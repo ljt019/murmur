@@ -1,10 +1,14 @@
 //! Kokoro-82M configuration (`config.json`) and HuggingFace snapshot resolution/download.
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 use tracing::info;
 
 pub const DEFAULT_REPO_ID: &str = "hexgrad/Kokoro-82M";
@@ -153,6 +157,19 @@ pub fn resolve_model_dir(explicit: Option<&Path>) -> Result<PathBuf> {
     Ok(local_cache)
 }
 
+fn extract_sha256_etag(raw: &str) -> Option<String> {
+    let trimmed = raw
+        .trim()
+        .strip_prefix("W/")
+        .unwrap_or(raw.trim())
+        .trim_matches('"');
+    if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(trimmed.to_ascii_lowercase())
+    } else {
+        None
+    }
+}
+
 pub fn download_hf_file(repo_id: &str, filename: &str, dest: &Path) -> Result<()> {
     if dest.exists() {
         return Ok(());
@@ -160,25 +177,116 @@ pub fn download_hf_file(repo_id: &str, filename: &str, dest: &Path) -> Result<()
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)?;
     }
+    let _ = rustls_graviola::default_provider().install_default();
     let url = format!("https://huggingface.co/{repo_id}/resolve/main/{filename}");
     info!("Downloading {url} -> {}", dest.display());
-    let client = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(600))
-        .build()?;
-    let mut req = client.get(&url);
+
+    // Issue the initial HF request without auto-redirect so we capture `x-linked-etag` (the true
+    // LFS SHA-256) from huggingface.co and never forward `HF_TOKEN` to third-party CDN hosts.
+    let no_redirect_agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_global(Some(Duration::from_secs(600)))
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let mut req = no_redirect_agent.get(&url);
     if let Ok(tok) = std::env::var("HF_TOKEN")
         && !tok.is_empty()
     {
-        req = req.bearer_auth(tok);
+        req = req.header("Authorization", &format!("Bearer {tok}"));
     }
-    let resp = req
-        .send()
-        .with_context(|| format!("GET {url}"))?
-        .error_for_status()
-        .map_err(|e| anyhow!("HF download failed for {url}: {e}"))?;
-    let bytes = resp.bytes()?;
-    let tmp = dest.with_extension("tmp");
-    fs::write(&tmp, &bytes)?;
-    fs::rename(&tmp, dest)?;
+    let initial = req.call().with_context(|| format!("GET {url}"))?;
+    let expected_sha256 = initial
+        .headers()
+        .get("x-linked-etag")
+        .and_then(|v| v.to_str().ok())
+        .and_then(extract_sha256_etag);
+
+    let resp = if initial.status().is_redirection() {
+        let loc = initial
+            .headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok())
+            .with_context(|| format!("redirect without Location header for {url}"))?
+            .to_string();
+        let target_url = if loc.starts_with("http://") || loc.starts_with("https://") {
+            loc
+        } else {
+            format!("https://huggingface.co{loc}")
+        };
+        let cdn_agent: ureq::Agent = ureq::Agent::config_builder()
+            .timeout_global(Some(Duration::from_secs(600)))
+            .build()
+            .into();
+        cdn_agent
+            .get(&target_url)
+            .call()
+            .with_context(|| format!("GET {target_url}"))?
+    } else if initial.status().is_success() {
+        initial
+    } else {
+        bail!("HF download failed for {url}: HTTP {}", initial.status());
+    };
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let tmp = dest.with_file_name(format!(
+        ".{}.{pid}.{seq}.tmp",
+        dest.file_name().and_then(|n| n.to_str()).unwrap_or("dl")
+    ));
+
+    let write_res: Result<()> = (|| {
+        let mut reader = resp.into_body().into_reader();
+        let mut file =
+            File::create(&tmp).with_context(|| format!("creating temp file {}", tmp.display()))?;
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            file.write_all(&buf[..n])?;
+            hasher.update(&buf[..n]);
+        }
+        file.flush()?;
+        if let Some(expected) = expected_sha256 {
+            let actual: String = hasher
+                .finalize()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            if actual != expected {
+                bail!("SHA-256 mismatch for {url}: expected {expected}, got {actual}");
+            }
+        }
+        Ok(())
+    })();
+
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+    if let Err(e) = fs::rename(&tmp, dest) {
+        let _ = fs::remove_file(&tmp);
+        return Err(e).with_context(|| format!("renaming {} -> {}", tmp.display(), dest.display()));
+    }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_hf_sha256_etags() {
+        let h = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert_eq!(extract_sha256_etag(&format!("\"{h}\"")).as_deref(), Some(h));
+        assert_eq!(
+            extract_sha256_etag(&format!("W/\"{h}\"")).as_deref(),
+            Some(h)
+        );
+        assert_eq!(extract_sha256_etag("\"not-a-sha256\""), None);
+    }
 }

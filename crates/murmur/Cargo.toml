@@ -28,17 +28,21 @@ loqui-g2p = "0.4"
 ogg = "0.9"
 oxideav-aac = "0.1"
 parking_lot = "0.12"
+prometheus-client = "0.26"
 pytorch-reader = "0.22"
 rayon = "1"
 regex = "1"
-reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+rustls-graviola = "0.4"
 rusty-opus = "1.2"
 rusty_mp3 = "1.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sha2 = "0.11"
 thiserror = "2"
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "sync", "signal"] }
 tokio-stream = "0.1"
+tower-http = { version = "0.6", features = ["catch-panic", "limit", "request-id", "timeout", "trace"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+ureq = { version = "3.6", default-features = false, features = ["rustls-no-provider", "rustls-webpki-roots"] }
 zip = { version = "9", default-features = false, features = ["deflate"] }
