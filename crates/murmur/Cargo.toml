@@ -1,0 +1,41 @@
+[package]
+name = "murmur"
+version = "0.1.0"
+edition = "2024"
+description = "Dedicated Rust GPU inference engine (CUDA & ROCm) for hexgrad/Kokoro-82M"
+license = "MIT"
+build = "build.rs"
+
+[features]
+default = ["cuda"]
+cuda = ["dep:cudarc"]
+rocm = ["dep:rocm-rs"]
+
+[dependencies]
+anyhow = "1"
+axum = "0.8"
+base64 = "0.22"
+bytemuck = "1"
+clap = { version = "4", features = ["derive", "env"] }
+# CUDA driver and cuBLAS bindings. Loaded at run time (dlopen), so the build needs no CUDA libs.
+cudarc = { version = "0.19.10", default-features = false, features = ["std", "driver", "nvrtc", "cublas", "f16", "dynamic-loading", "cuda-12090"], optional = true }
+# ROCm HIP and rocBLAS bindings (pre-generated bindings used with SKIP_BINDGEN=1).
+rocm-rs = { version = "0.5.2", default-features = false, features = ["macros"], optional = true }
+flacenc = "0.5"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+futures-util = "0.3"
+half = { version = "2", features = ["bytemuck"] }
+parking_lot = "0.12"
+rayon = "1"
+regex = "1"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
+rusty_mp3 = "1.2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+thiserror = "2"
+tokio = { version = "1", features = ["full"] }
+tokio-stream = "0.1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+unicode-normalization = "0.1"
+zip = { version = "2", default-features = false, features = ["deflate"] }

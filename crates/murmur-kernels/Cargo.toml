@@ -1,0 +1,34 @@
+[package]
+name = "murmur-kernels"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "murmur's GPU kernels, written in Rust and compiled to CUDA PTX (cuda-oxide) or ROCm AMDGCN HSACO (rustc)"
+
+# Built on its own by murmur's build.rs, never as part of murmur's host workspace.
+[workspace]
+
+[lib]
+name = "murmur_kernels"
+path = "src/lib.rs"
+crate-type = ["cdylib"]
+
+[[bin]]
+name = "murmur-kernels"
+path = "src/main.rs"
+
+[dependencies]
+cuda-device = { git = "https://github.com/NVIDIA/cuda-rust.git", rev = "32b93c104dc6e6445a9884f8e16f4862f2da951f", optional = true }
+# Shared math (sinf, cosf, atan2f, tanhf, expf, logf on no_std amdgcn & cuda-oxide).
+libm = "=0.2.16"
+
+[profile.release]
+opt-level = 3
+lto = true
+debug = false
+
+[features]
+default = ["cuda"]
+cuda = ["dep:cuda-device"]
+rocm = []
