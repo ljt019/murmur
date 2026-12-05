@@ -1,0 +1,79 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CUDA_VERSION: "12-9"
+  CUDA_HOME: /usr/local/cuda-12.9
+
+jobs:
+  fmt:
+    name: rustfmt
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          components: rustfmt
+      - run: cargo fmt --all --check
+      - run: cargo fmt --manifest-path crates/murmur-kernels/Cargo.toml --check
+
+  build-test:
+    name: build, clippy, test
+    runs-on: ubuntu-24.04
+    env:
+      MURMUR_CUDA_ARCHS: "86"
+      # cuda-oxide's codegen backend uses unstable rustc internals.
+      RUSTC_BOOTSTRAP: "1"
+      # Keep in step with crates/murmur-kernels/Cargo.toml.
+      CUDA_RUST_REV: 32b93c104dc6e6445a9884f8e16f4862f2da951f
+    steps:
+      - uses: actions/checkout@v4
+
+      # ptxas, fatbinary and libdevice come with cuda-nvcc. The CUDA driver, cuBLAS and cuBLASLt
+      # are loaded at run time (cudarc), so nothing else is needed to build.
+      - name: Install CUDA toolkit
+        run: |
+          curl -fsSLO https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb
+          sudo dpkg -i cuda-keyring_1.1-1_all.deb
+          rm cuda-keyring_1.1-1_all.deb
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            cuda-nvcc-"${CUDA_VERSION}" \
+            libffi-dev libxml2-dev libzstd-dev zlib1g-dev
+          echo "${CUDA_HOME}/bin" >> "$GITHUB_PATH"
+
+      # crates/murmur-kernels/rust-toolchain.toml pins 1.99.1 with rustc-dev and llvm-tools for cuda-oxide.
+      - uses: dtolnay/rust-toolchain@1.99.1
+        with:
+          components: rust-src, rustc-dev, llvm-tools, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          cache-directories: ~/.cargo/cuda-oxide
+
+      - name: Install cargo-oxide
+        run: |
+          if ! command -v cargo-oxide >/dev/null; then
+            cargo install --locked --git https://github.com/NVIDIA/cuda-rust.git --rev "$CUDA_RUST_REV" cargo-oxide
+          fi
+
+      - name: Clippy
+        run: cargo clippy --all-targets --locked
+
+      - name: Build
+        run: cargo build --release --locked
+
+      # Hosted runners have no GPU, so the CUDA kernel tests are skipped here.
+      # Run `cargo test` on a GPU machine to cover them.
+      - name: Test (CPU only)
+        run: cargo test --locked -- --skip gpu_tests
