@@ -21,7 +21,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: dtolnay/rust-toolchain@1.120.0
         with:
           components: rustfmt
       - run: cargo fmt --all --check
@@ -53,7 +53,7 @@ jobs:
           echo "${CUDA_HOME}/bin" >> "$GITHUB_PATH"
 
       # crates/murmur-kernels/rust-toolchain.toml pins 1.99.1 with rustc-dev and llvm-tools for cuda-oxide.
-      - uses: dtolnay/rust-toolchain@1.99.1
+      - uses: dtolnay/rust-toolchain@1.120.0
         with:
           components: rust-src, rustc-dev, llvm-tools, clippy
 
