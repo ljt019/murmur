@@ -191,8 +191,8 @@ async fn main() -> Result<()> {
             port,
             default_voice,
         } => {
-            // Warm up embedded English G2P lexicon before binding HTTP port
-            let _ = g2p::lexicon::global_lexicons();
+            // Warm up embedded English G2P lexicon and neural OOV model before binding HTTP port
+            g2p::warmup(default_voice.starts_with('b'));
             let engine = KokoroEngine::load(&model_dir, cli.device, cli.quant)?;
             let voices = VoiceManager::new(model_dir);
             let _ = voices.get(&default_voice)?;

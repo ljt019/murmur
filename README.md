@@ -69,7 +69,7 @@ Both backends use Rust 1.99.1 with `rust-src`, `rustc-dev`, and `llvm-tools` (pi
 
 ### API & timestamps
 
-- `POST /v1/audio/speech` — OpenAI-compatible TTS (`stream: true | false`, `response_format`: `mp3`, `wav`, `pcm`, `flac`, `speed`, OpenAI voice aliases, and weighted voice blends such as `af_heart(2)+af_bella(1)`).
+- `POST /v1/audio/speech` — OpenAI-compatible TTS (`stream: true | false`, `response_format`: `mp3`, `opus`, `aac`, `flac`, `wav`, `pcm`, `speed`, OpenAI voice aliases, and weighted voice blends such as `af_heart(2)+af_bella(1)`).
 - `POST /dev/captioned_speech` — Kokoro-FastAPI-compatible speech with word-level `timestamps` (`stream: false` JSON or `stream: true` NDJSON with cumulative chunk offsets).
 - Also exposes `/dev/phonemize`, `/dev/generate_from_phonemes`, `/v1/audio/voices`, `/v1/models`, `/health`, and `/metrics`.
 

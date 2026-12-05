@@ -1,7 +1,10 @@
-//! Pure-Rust English text normalizer (numbers, currency, times, URLs, emails, phone numbers,
-//! abbreviations, units, contractions, symbols, and ALL-CAPS), mirroring Kokoro-FastAPI's
-//! `EnglishNormalizer` and `NormalizationOptions`.
+//! Pure-Rust English text normalizer for Kokoro-FastAPI extras (URLs, emails, phone numbers,
+//! titles, times, version numbers, currency multipliers, units, ranges, ALL-CAPS, symbols, emoji).
+//!
+//! Standard numbers, decimals, ordinals, years, percentages, and `$`/`£`/`€` currencies are left
+//! intact for `loqui-g2p` to read natively with Misaki parity and tight timestamp alignment.
 
+use loqui_g2p::numbers::cardinal;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::sync::OnceLock;
@@ -48,171 +51,6 @@ impl Default for NormalizationOptions {
     }
 }
 
-/// Converts an integer (up to quintillions) to English cardinal words.
-pub fn int_to_words(n: i64) -> String {
-    if n == 0 {
-        return "zero".to_string();
-    }
-    if n < 0 {
-        return format!("minus {}", uint_to_words(n.unsigned_abs()));
-    }
-    uint_to_words(n as u64)
-}
-
-pub fn uint_to_words(n: u64) -> String {
-    if n == 0 {
-        return "zero".to_string();
-    }
-    const ONES: [&str; 20] = [
-        "",
-        "one",
-        "two",
-        "three",
-        "four",
-        "five",
-        "six",
-        "seven",
-        "eight",
-        "nine",
-        "ten",
-        "eleven",
-        "twelve",
-        "thirteen",
-        "fourteen",
-        "fifteen",
-        "sixteen",
-        "seventeen",
-        "eighteen",
-        "nineteen",
-    ];
-    const TENS: [&str; 10] = [
-        "", "", "twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety",
-    ];
-    const SCALES: [&str; 7] = [
-        "",
-        "thousand",
-        "million",
-        "billion",
-        "trillion",
-        "quadrillion",
-        "quintillion",
-    ];
-
-    fn under_1000(mut v: u64) -> String {
-        let mut parts = Vec::new();
-        if v >= 100 {
-            parts.push(format!("{} hundred", ONES[(v / 100) as usize]));
-            v %= 100;
-        }
-        if v >= 20 {
-            let t = TENS[(v / 10) as usize];
-            let o = ONES[(v % 10) as usize];
-            if o.is_empty() {
-                parts.push(t.to_string());
-            } else {
-                parts.push(format!("{t} {o}"));
-            }
-        } else if v > 0 {
-            parts.push(ONES[v as usize].to_string());
-        }
-        parts.join(" ")
-    }
-
-    let mut rem = n;
-    let mut scale_idx = 0usize;
-    let mut groups = Vec::new();
-    while rem > 0 {
-        let chunk = rem % 1000;
-        if chunk > 0 {
-            let w = under_1000(chunk);
-            if SCALES[scale_idx].is_empty() {
-                groups.push(w);
-            } else {
-                groups.push(format!("{w} {}", SCALES[scale_idx]));
-            }
-        }
-        rem /= 1000;
-        scale_idx += 1;
-    }
-    groups.reverse();
-    groups.join(" ")
-}
-
-/// Converts a positive integer to English ordinal words (`1 -> first`, `21 -> twenty first`).
-pub fn ordinal_to_words(n: u64) -> String {
-    let base = uint_to_words(n);
-    let mut words: Vec<String> = base.split_whitespace().map(str::to_string).collect();
-    if let Some(last) = words.last_mut() {
-        let ord = match last.as_str() {
-            "one" => "first".to_string(),
-            "two" => "second".to_string(),
-            "three" => "third".to_string(),
-            "five" => "fifth".to_string(),
-            "eight" => "eighth".to_string(),
-            "nine" => "ninth".to_string(),
-            "twelve" => "twelfth".to_string(),
-            w if w.ends_with('y') => format!("{}ieth", &w[..w.len() - 1]),
-            w => format!("{w}th"),
-        };
-        *last = ord;
-    }
-    words.join(" ")
-}
-
-/// Converts a 4-digit year (`1999 -> nineteen ninety nine`, `2005 -> two thousand five`,
-/// `2026 -> twenty twenty six`).
-pub fn year_to_words(year: u64) -> String {
-    if (2000..2010).contains(&year) {
-        return uint_to_words(year);
-    }
-    let hi = year / 100;
-    let lo = year % 100;
-    if lo == 0 {
-        return format!("{} hundred", uint_to_words(hi));
-    }
-    if lo < 10 {
-        return format!("{} oh {}", uint_to_words(hi), uint_to_words(lo));
-    }
-    format!("{} {}", uint_to_words(hi), uint_to_words(lo))
-}
-
-fn decimal_str_to_words(s: &str) -> String {
-    let (neg, rest) = match s.strip_prefix('-') {
-        Some(r) => (true, r),
-        None => (false, s),
-    };
-    let clean = rest.replace(',', "");
-    let mut out = if neg {
-        "minus ".to_string()
-    } else {
-        String::new()
-    };
-    if let Some((whole, frac)) = clean.split_once('.') {
-        if !whole.is_empty()
-            && let Ok(v) = whole.parse::<u64>()
-        {
-            out.push_str(&uint_to_words(v));
-        }
-        if !frac.is_empty() {
-            if !out.is_empty() && !out.ends_with(' ') {
-                out.push(' ');
-            }
-            out.push_str("point");
-            for ch in frac.chars() {
-                if let Some(d) = ch.to_digit(10) {
-                    out.push(' ');
-                    out.push_str(&uint_to_words(d as u64));
-                }
-            }
-        }
-    } else if let Ok(v) = clean.parse::<u64>() {
-        out.push_str(&uint_to_words(v));
-    } else {
-        return s.to_string();
-    }
-    out.trim().to_string()
-}
-
 fn is_roman_numeral(s: &str) -> bool {
     !s.is_empty()
         && s.bytes()
@@ -235,7 +73,6 @@ pub fn normalize_text(text: &str, opts: &NormalizationOptions) -> String {
             .collect();
     }
 
-    // Normalize smart quotes / dashes slightly while preserving Kokoro punctuation
     s = s.replace('\u{00a0}', " ");
 
     if opts.email_normalization {
@@ -258,7 +95,6 @@ pub fn normalize_text(text: &str, opts: &NormalizationOptions) -> String {
         s = re
             .replace_all(&s, |caps: &regex::Captures| {
                 let proto = caps[1].to_ascii_lowercase();
-                let mut rest = caps[2].to_string();
                 let prefix = if proto.starts_with("https") {
                     "https "
                 } else if proto.starts_with("http") {
@@ -266,7 +102,7 @@ pub fn normalize_text(text: &str, opts: &NormalizationOptions) -> String {
                 } else {
                     "www "
                 };
-                rest = rest
+                let rest = caps[2]
                     .replace('.', " dot ")
                     .replace('/', " slash ")
                     .replace('-', " dash ")
@@ -297,7 +133,7 @@ pub fn normalize_text(text: &str, opts: &NormalizationOptions) -> String {
                         let digits: Vec<String> = m
                             .as_str()
                             .chars()
-                            .filter_map(|c| c.to_digit(10).map(|d| uint_to_words(d as u64)))
+                            .filter_map(|c| c.to_digit(10).map(|d| cardinal(d as u64)))
                             .collect();
                         groups.push(digits.join(" "));
                     }
@@ -307,7 +143,7 @@ pub fn normalize_text(text: &str, opts: &NormalizationOptions) -> String {
             .into_owned();
     }
 
-    // Abbreviations (Dr., Mr., Mrs., Ms.)
+    // Titles (Dr., Mr., Mrs., Ms.)
     {
         static DR_RE: OnceLock<Regex> = OnceLock::new();
         static MR_RE: OnceLock<Regex> = OnceLock::new();
@@ -341,18 +177,18 @@ pub fn normalize_text(text: &str, opts: &NormalizationOptions) -> String {
             .replace_all(&s, |caps: &regex::Captures| {
                 let h: u64 = caps[1].parse().unwrap_or(0);
                 let m: u64 = caps[2].parse().unwrap_or(0);
-                let mut parts = vec![uint_to_words(h)];
+                let mut parts = vec![cardinal(h)];
                 if m > 0 && m < 10 {
-                    parts.push(format!("oh {}", uint_to_words(m)));
+                    parts.push(format!("oh {}", cardinal(m)));
                 } else if m >= 10 {
-                    parts.push(uint_to_words(m));
+                    parts.push(cardinal(m));
                 } else if caps.get(3).is_none() && caps.get(4).is_none() {
                     parts.push("o'clock".to_string());
                 }
                 if let Some(sec_m) = caps.get(3) {
                     let sec: u64 = sec_m.as_str().parse().unwrap_or(0);
                     let sw = if sec == 1 { "second" } else { "seconds" };
-                    parts.push(format!("and {} {sw}", uint_to_words(sec)));
+                    parts.push(format!("and {} {sw}", cardinal(sec)));
                 }
                 if let Some(ampm) = caps.get(4) {
                     parts.push(ampm.as_str().to_ascii_uppercase());
@@ -372,11 +208,37 @@ pub fn normalize_text(text: &str, opts: &NormalizationOptions) -> String {
                     .split('.')
                     .map(|p| {
                         p.parse::<u64>()
-                            .map(uint_to_words)
+                            .map(cardinal)
                             .unwrap_or_else(|_| p.to_string())
                     })
                     .collect::<Vec<_>>()
                     .join(" point ")
+            })
+            .into_owned();
+    }
+
+    // Currency multipliers ($100k, €5.5M, £2B); plain currencies ($19.99, £5) are handled by loqui-g2p.
+    {
+        static MONEY_MULT_RE: OnceLock<Regex> = OnceLock::new();
+        let re = MONEY_MULT_RE.get_or_init(|| {
+            Regex::new(r"(-?)([$£€])(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)([kmbKMB])\b").unwrap()
+        });
+        s = re
+            .replace_all(&s, |caps: &regex::Captures| {
+                let sign = if caps[1].is_empty() { "" } else { "minus " };
+                let unit = match &caps[2] {
+                    "$" => "dollars",
+                    "£" => "pounds",
+                    "€" => "euros",
+                    _ => "dollars",
+                };
+                let scale = match caps[4].to_ascii_lowercase().as_str() {
+                    "k" => "thousand",
+                    "m" => "million",
+                    "b" => "billion",
+                    _ => "",
+                };
+                format!("{sign}{} {scale} {unit}", &caps[3])
             })
             .into_owned();
     }
@@ -394,162 +256,38 @@ pub fn normalize_text(text: &str, opts: &NormalizationOptions) -> String {
             .replace_all(&s, |caps: &regex::Captures| {
                 let num = &caps[1];
                 let plural = num != "1";
-                let unit = match &caps[2] {
-                    "GB" => {
-                        if plural {
-                            "gigabytes"
-                        } else {
-                            "gigabyte"
-                        }
-                    }
-                    "MB" => {
-                        if plural {
-                            "megabytes"
-                        } else {
-                            "megabyte"
-                        }
-                    }
-                    "KB" => {
-                        if plural {
-                            "kilobytes"
-                        } else {
-                            "kilobyte"
-                        }
-                    }
-                    "TB" => {
-                        if plural {
-                            "terabytes"
-                        } else {
-                            "terabyte"
-                        }
-                    }
-                    "GHz" => "gigahertz",
-                    "MHz" => "megahertz",
-                    "kHz" => "kilohertz",
-                    "Hz" => "hertz",
-                    "ms" => {
-                        if plural {
-                            "milliseconds"
-                        } else {
-                            "millisecond"
-                        }
-                    }
-                    "km" => {
-                        if plural {
-                            "kilometers"
-                        } else {
-                            "kilometer"
-                        }
-                    }
-                    "cm" => {
-                        if plural {
-                            "centimeters"
-                        } else {
-                            "centimeter"
-                        }
-                    }
-                    "mm" => {
-                        if plural {
-                            "millimeters"
-                        } else {
-                            "millimeter"
-                        }
-                    }
-                    "kg" => {
-                        if plural {
-                            "kilograms"
-                        } else {
-                            "kilogram"
-                        }
-                    }
-                    "mg" => {
-                        if plural {
-                            "milligrams"
-                        } else {
-                            "milligram"
-                        }
-                    }
-                    "mph" => "miles per hour",
-                    "kph" => "kilometers per hour",
-                    other => other,
+                let unit = match (&caps[2], plural) {
+                    ("GB", true) => "gigabytes",
+                    ("GB", false) => "gigabyte",
+                    ("MB", true) => "megabytes",
+                    ("MB", false) => "megabyte",
+                    ("KB", true) => "kilobytes",
+                    ("KB", false) => "kilobyte",
+                    ("TB", true) => "terabytes",
+                    ("TB", false) => "terabyte",
+                    ("GHz", _) => "gigahertz",
+                    ("MHz", _) => "megahertz",
+                    ("kHz", _) => "kilohertz",
+                    ("Hz", _) => "hertz",
+                    ("ms", true) => "milliseconds",
+                    ("ms", false) => "millisecond",
+                    ("km", true) => "kilometers",
+                    ("km", false) => "kilometer",
+                    ("cm", true) => "centimeters",
+                    ("cm", false) => "centimeter",
+                    ("mm", true) => "millimeters",
+                    ("mm", false) => "millimeter",
+                    ("kg", true) => "kilograms",
+                    ("kg", false) => "kilogram",
+                    ("mg", true) => "milligrams",
+                    ("mg", false) => "milligram",
+                    ("mph", _) => "miles per hour",
+                    ("kph", _) => "kilometers per hour",
+                    (other, _) => other,
                 };
                 format!("{num} {unit}")
             })
             .into_owned();
-    }
-
-    // Currency ($19.99, £5, €100k)
-    {
-        static MONEY_RE: OnceLock<Regex> = OnceLock::new();
-        let re = MONEY_RE.get_or_init(|| {
-            Regex::new(r"(-?)([$£€])(\d{1,3}(?:,\d{3})+|\d+)(?:\.(\d+))?([kmbKMB])?\b").unwrap()
-        });
-        s = re
-            .replace_all(&s, |caps: &regex::Captures| {
-                let neg = !caps[1].is_empty();
-                let (bill_s, bill_p, coin_s, coin_p) = match &caps[2] {
-                    "$" => ("dollar", "dollars", "cent", "cents"),
-                    "£" => ("pound", "pounds", "penny", "pence"),
-                    "€" => ("euro", "euros", "cent", "cents"),
-                    _ => ("dollar", "dollars", "cent", "cents"),
-                };
-                let whole_str = caps[3].replace(',', "");
-                let Ok(whole) = whole_str.parse::<u64>() else {
-                    return caps[0].to_string();
-                };
-                let mult = caps
-                    .get(5)
-                    .map(|m| match m.as_str().to_ascii_lowercase().as_str() {
-                        "k" => " thousand",
-                        "m" => " million",
-                        "b" => " billion",
-                        _ => "",
-                    });
-                let sign = if neg { "minus " } else { "" };
-                if let Some(mword) = mult {
-                    let num_w = if let Some(f) = caps.get(4) {
-                        decimal_str_to_words(&format!("{whole_str}.{}", f.as_str()))
-                    } else {
-                        uint_to_words(whole)
-                    };
-                    return format!("{sign}{num_w}{mword} {bill_p}");
-                }
-                if let Some(frac) = caps.get(4) {
-                    let fstr = frac.as_str();
-                    if fstr.len() <= 2 {
-                        let cents: u64 = if fstr.len() == 1 {
-                            fstr.parse::<u64>().unwrap_or(0) * 10
-                        } else {
-                            fstr.parse::<u64>().unwrap_or(0)
-                        };
-                        let bw = if whole == 1 { bill_s } else { bill_p };
-                        let cw = if cents == 1 { coin_s } else { coin_p };
-                        if cents == 0 {
-                            return format!("{sign}{} {bw}", uint_to_words(whole));
-                        }
-                        if whole == 0 {
-                            return format!("{sign}{} {cw}", uint_to_words(cents));
-                        }
-                        return format!(
-                            "{sign}{} {bw} and {} {cw}",
-                            uint_to_words(whole),
-                            uint_to_words(cents)
-                        );
-                    }
-                    let num_w = decimal_str_to_words(&format!("{whole_str}.{fstr}"));
-                    return format!("{sign}{num_w} {bill_p}");
-                }
-                let bw = if whole == 1 { bill_s } else { bill_p };
-                format!("{sign}{} {bw}", uint_to_words(whole))
-            })
-            .into_owned();
-    }
-
-    // Percentage (e.g. 99.5% -> 99.5 percent)
-    {
-        static PCT_RE: OnceLock<Regex> = OnceLock::new();
-        let re = PCT_RE.get_or_init(|| Regex::new(r"(\d+(?:\.\d+)?)%").unwrap());
-        s = re.replace_all(&s, "$1 percent").into_owned();
     }
 
     // Numeric ranges (10-20 -> 10 to 20)
@@ -604,16 +342,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn normalizes_numbers_money_and_times() {
+    fn normalizes_times_urls_titles_and_multipliers() {
         let opts = NormalizationOptions::default();
-        assert_eq!(int_to_words(0), "zero");
-        assert_eq!(int_to_words(42), "forty two");
-        assert_eq!(int_to_words(1024), "one thousand twenty four");
-        assert_eq!(ordinal_to_words(23), "twenty third");
-        assert_eq!(year_to_words(2026), "twenty twenty six");
         assert_eq!(
-            normalize_text("It costs $19.99 at 3:05 pm!", &opts),
-            "It costs nineteen dollars and ninety nine cents at three oh five PM!"
+            normalize_text(
+                "Dr. Smith meets at 3:05 pm with a $100k budget ($19.99 fee)!",
+                &opts
+            ),
+            "Doctor Smith meets at three oh five PM with a 100 thousand dollars budget ($19.99 fee)!"
+        );
+        assert_eq!(
+            normalize_text("Email a@b.com or visit https://foo.bar/baz", &opts),
+            "Email a at b dot com or visit https foo dot bar slash baz"
         );
     }
 }

@@ -6,7 +6,7 @@
 //! - `GET  /v1/audio/voices`, `GET /v1/models`, `GET /health`, `GET /metrics`
 
 use crate::audio::{
-    AudioFormat, StreamingMp3Encoder, encode_flac, encode_full, encode_pcm_bytes, f32_to_i16,
+    AudioFormat, StreamingEncoder, encode_full, encode_pcm_bytes, f32_to_i16,
     trim_silence_and_adjust_timestamps, wav_header,
 };
 use crate::config::SAMPLE_RATE;
@@ -304,11 +304,17 @@ async fn handle_speech(
         let Ok((_, pack)) = state_bg.voices.get(&voice_expr) else {
             return;
         };
-        if fmt == AudioFormat::Wav && tx.blocking_send(Ok(wav_header(None).to_vec())).is_err() {
+        let mut enc = match StreamingEncoder::new(fmt) {
+            Ok(e) => e,
+            Err(e) => {
+                let _ = tx.blocking_send(Err(std::io::Error::other(e.to_string())));
+                return;
+            }
+        };
+        let hdr = enc.header();
+        if !hdr.is_empty() && tx.blocking_send(Ok(hdr)).is_err() {
             return;
         }
-        let mut mp3_enc = (fmt == AudioFormat::Mp3).then(StreamingMp3Encoder::new);
-        let mut flac_pcm: Vec<i16> = Vec::new();
         let total = chunks.len();
         for (idx, chunk) in chunks.into_iter().enumerate() {
             let t0 = Instant::now();
@@ -346,15 +352,7 @@ async fn handle_speech(
                 idx + 1 == total,
                 &mut empty_ts,
             );
-            let encoded = match fmt {
-                AudioFormat::Wav | AudioFormat::Pcm => Ok(encode_pcm_bytes(&trimmed)),
-                AudioFormat::Mp3 => mp3_enc.as_mut().unwrap().push(&trimmed),
-                AudioFormat::Flac => {
-                    flac_pcm.extend_from_slice(&trimmed);
-                    Ok(Vec::new())
-                }
-            };
-            match encoded {
+            match enc.push(&trimmed) {
                 Ok(bytes) if !bytes.is_empty() => {
                     if tx.blocking_send(Ok(bytes)).is_err() {
                         return;
@@ -367,24 +365,13 @@ async fn handle_speech(
                 }
             }
         }
-        if let Some(mut enc) = mp3_enc {
-            match enc.finish() {
-                Ok(tail) if !tail.is_empty() => {
-                    let _ = tx.blocking_send(Ok(tail));
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    let _ = tx.blocking_send(Err(std::io::Error::other(e.to_string())));
-                }
+        match enc.finish() {
+            Ok(tail) if !tail.is_empty() => {
+                let _ = tx.blocking_send(Ok(tail));
             }
-        } else if fmt == AudioFormat::Flac && !flac_pcm.is_empty() {
-            match encode_flac(&flac_pcm) {
-                Ok(bytes) => {
-                    let _ = tx.blocking_send(Ok(bytes));
-                }
-                Err(e) => {
-                    let _ = tx.blocking_send(Err(std::io::Error::other(e.to_string())));
-                }
+            Ok(_) => {}
+            Err(e) => {
+                let _ = tx.blocking_send(Err(std::io::Error::other(e.to_string())));
             }
         }
     });
@@ -567,7 +554,9 @@ async fn handle_captioned_speech(
                     Ok(b)
                 }
                 AudioFormat::Wav | AudioFormat::Pcm => Ok(encode_pcm_bytes(&trimmed)),
-                AudioFormat::Mp3 | AudioFormat::Flac => encode_full(&trimmed, fmt),
+                AudioFormat::Mp3 | AudioFormat::Opus | AudioFormat::Aac | AudioFormat::Flac => {
+                    encode_full(&trimmed, fmt)
+                }
             };
             match audio_bytes {
                 Ok(bytes) => {
