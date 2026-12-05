@@ -1,6 +1,6 @@
 # Murmur
 
-Pure-Rust GPU inference engine for [`hexgrad/Kokoro-82M`](https://huggingface.co/hexgrad/Kokoro-82M) (zero Python, PyTorch, `espeak-ng`, or C/C++ FFI).
+Inference engine for [`hexgrad/Kokoro-82M`](https://huggingface.co/hexgrad/Kokoro-82M) 
 
 ## Supported hardware & precisions
 
@@ -66,12 +66,6 @@ All GPU kernels live in `crates/murmur-kernels` and share model-level implementa
 - **ROCm:** compiled directly to AMDGCN HSACO (`rustc --target amdgcn-amd-amdhsa -Z build-std=core`) with native RDNA 3.5 `v_wmma_i32_16x16x16_iu8`; `crates/murmur/build.rs` parses the emitted LLVM IR to generate typed host launch wrappers and static LDS sizing.
 
 Both backends use Rust 1.99.1 with `rust-src`, `rustc-dev`, and `llvm-tools` (pinned in `crates/murmur-kernels/rust-toolchain.toml` and provided by `nix develop` / `nix develop .#rocm`).
-
-### API & timestamps
-
-- `POST /v1/audio/speech` — OpenAI-compatible TTS (`stream: true | false`, `response_format`: `mp3`, `opus`, `aac`, `flac`, `wav`, `pcm`, `speed`, OpenAI voice aliases, and weighted voice blends such as `af_heart(2)+af_bella(1)`).
-- `POST /dev/captioned_speech` — Kokoro-FastAPI-compatible speech with word-level `timestamps` (`stream: false` JSON or `stream: true` NDJSON with cumulative chunk offsets).
-- Also exposes `/dev/phonemize`, `/dev/generate_from_phonemes`, `/v1/audio/voices`, `/v1/models`, `/health`, and `/metrics`.
 
 ## Testing and verification
 
