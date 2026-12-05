@@ -1,8 +1,9 @@
-#![allow(dead_code)]
 #![allow(clippy::too_many_arguments, clippy::missing_safety_doc)]
 //! murmur's GPU host layer, backed by CUDA (`cudarc`) or ROCm (`rocm-rs`) behind `backend/`.
 
+#[allow(dead_code)]
 pub mod backend;
+#[allow(dead_code)]
 pub mod launch;
 pub mod ops;
 
@@ -16,18 +17,10 @@ pub use half::bf16;
 use anyhow::{Result, bail};
 use backend::RawDevicePtr;
 
-pub fn context() -> Result<()> {
-    backend::bind_context()
-}
-
 #[derive(Debug, Clone)]
 pub struct GpuInfo {
-    pub device_id: i32,
     pub arch: String,
-    pub arch_code: i32,
     pub sm_count: i32,
-    pub free_bytes: usize,
-    pub total_bytes: usize,
 }
 
 /// Allocates `len` zeroed elements on `stream`.
@@ -98,14 +91,6 @@ pub fn copy<T: Pod>(
     Ok(())
 }
 
-/// Stream-ordered memset to zero.
-pub fn zero<T: Pod>(stream: &Stream, mut dst: DeviceViewMut<'_, T>) -> Result<()> {
-    if !dst.is_empty() {
-        backend::memset_zeros(stream, &mut dst)?;
-    }
-    Ok(())
-}
-
 /// Ensures `buf` holds at least `len` elements (contents not preserved).
 pub fn grow<T: Pod>(stream: &Stream, buf: &mut DeviceBuf<T>, len: usize) -> Result<()> {
     if len <= buf.len() {
@@ -131,6 +116,10 @@ pub(crate) fn dev_addr<T>(v: &impl RawDevicePtr<T>) -> u64 {
 
 pub(crate) fn dev_ptr<T>(v: &impl RawDevicePtr<T>) -> DevPtr {
     DevPtr(dev_addr(v))
+}
+
+pub(crate) fn dev_ptr_mut<T>(v: &mut impl RawDevicePtr<T>) -> DevPtr {
+    DevPtr(v.raw_dev_addr())
 }
 
 pub(crate) fn opt_ptr<T>(v: &Option<impl RawDevicePtr<T>>) -> DevPtr {

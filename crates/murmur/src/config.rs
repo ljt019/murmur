@@ -15,75 +15,46 @@ pub const DEFAULT_REPO_ID: &str = "hexgrad/Kokoro-82M";
 pub const SAMPLE_RATE: u32 = 24_000;
 pub const MAX_PHONEMES: usize = 510;
 
-#[allow(dead_code)]
-#[derive(Debug, Clone, Deserialize)]
-pub struct IstftNetConfig {
-    pub upsample_kernel_sizes: Vec<usize>,
-    pub upsample_rates: Vec<usize>,
-    pub gen_istft_hop_size: usize,
-    pub gen_istft_n_fft: usize,
-    pub resblock_dilation_sizes: Vec<Vec<usize>>,
-    pub resblock_kernel_sizes: Vec<usize>,
-    pub upsample_initial_channel: usize,
-}
-
-#[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 pub struct PlbertConfig {
-    pub hidden_size: usize,
-    pub num_attention_heads: usize,
-    pub intermediate_size: usize,
     pub max_position_embeddings: usize,
-    pub num_hidden_layers: usize,
-    #[serde(default)]
-    pub dropout: f32,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 pub struct KokoroConfig {
-    pub istftnet: IstftNetConfig,
-    pub dim_in: usize,
-    pub hidden_dim: usize,
-    pub max_conv_dim: usize,
     pub max_dur: usize,
-    pub multispeaker: bool,
-    pub n_layer: usize,
-    pub n_mels: usize,
-    pub n_token: usize,
-    pub style_dim: usize,
-    pub text_encoder_kernel_size: usize,
     pub plbert: PlbertConfig,
     pub vocab: HashMap<String, i32>,
+    #[serde(skip)]
+    char_vocab: HashMap<char, i32>,
 }
 
 impl KokoroConfig {
     pub fn load(path: &Path) -> Result<Self> {
         let text = fs::read_to_string(path)
             .with_context(|| format!("reading config {}", path.display()))?;
-        let cfg: Self = serde_json::from_str(&text)
+        let mut cfg: Self = serde_json::from_str(&text)
             .with_context(|| format!("parsing config {}", path.display()))?;
+        cfg.char_vocab = cfg
+            .vocab
+            .iter()
+            .filter_map(|(k, &v)| {
+                let mut chars = k.chars();
+                match (chars.next(), chars.next()) {
+                    (Some(c), None) => Some((c, v)),
+                    _ => None,
+                }
+            })
+            .collect();
         Ok(cfg)
-    }
-
-    pub fn char_vocab(&self) -> HashMap<char, i32> {
-        let mut map = HashMap::with_capacity(self.vocab.len());
-        for (k, &v) in &self.vocab {
-            let mut chars = k.chars();
-            if let (Some(c), None) = (chars.next(), chars.next()) {
-                map.insert(c, v);
-            }
-        }
-        map
     }
 
     /// Converts a phoneme string to `[0, id_0, ..., id_{n-1}, 0]` matching `KModel.forward`.
     pub fn encode_phonemes(&self, phonemes: &str) -> Result<Vec<i32>> {
-        let char_vocab = self.char_vocab();
         let mut ids = Vec::with_capacity(phonemes.chars().count() + 2);
         ids.push(0);
         for ch in phonemes.chars() {
-            if let Some(&id) = char_vocab.get(&ch) {
+            if let Some(&id) = self.char_vocab.get(&ch) {
                 ids.push(id);
             }
         }
@@ -99,24 +70,76 @@ impl KokoroConfig {
     }
 }
 
-fn hf_cache_dir() -> PathBuf {
-    if let Ok(p) = std::env::var("HF_HUB_CACHE") {
+fn cache_base_dir() -> PathBuf {
+    if let Ok(p) = std::env::var("XDG_CACHE_HOME")
+        && !p.is_empty()
+    {
         return PathBuf::from(p);
     }
-    if let Ok(p) = std::env::var("HF_HOME") {
+    std::env::home_dir()
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .join(".cache")
+}
+
+pub fn murmur_cache_dir() -> PathBuf {
+    cache_base_dir().join("murmur")
+}
+
+fn hf_cache_dir() -> PathBuf {
+    if let Ok(p) = std::env::var("HF_HUB_CACHE")
+        && !p.is_empty()
+    {
+        return PathBuf::from(p);
+    }
+    if let Ok(p) = std::env::var("HF_HOME")
+        && !p.is_empty()
+    {
         return PathBuf::from(p).join("hub");
     }
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_string());
-    PathBuf::from(home).join(".cache/huggingface/hub")
+    cache_base_dir().join("huggingface/hub")
+}
+
+fn is_complete_model_dir(p: &Path) -> bool {
+    p.join("kokoro-v1_0.pth").exists() && p.join("config.json").exists()
+}
+
+/// Checks local caches for an existing Kokoro-82M directory without triggering downloads.
+pub fn find_existing_model_dir(explicit: Option<&Path>) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        return Some(p.to_path_buf());
+    }
+    let hf_repo = hf_cache_dir().join("models--hexgrad--Kokoro-82M");
+    let hf_snaps = hf_repo.join("snapshots");
+    if let Ok(rev) = fs::read_to_string(hf_repo.join("refs/main")) {
+        let snap = hf_snaps.join(rev.trim());
+        if is_complete_model_dir(&snap) {
+            return Some(snap);
+        }
+    }
+    if let Ok(entries) = fs::read_dir(&hf_snaps) {
+        let mut dirs: Vec<PathBuf> = entries
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| is_complete_model_dir(p))
+            .collect();
+        dirs.sort();
+        if let Some(snap) = dirs.pop() {
+            return Some(snap);
+        }
+    }
+    let local_cache = murmur_cache_dir().join("kokoro-82m");
+    if is_complete_model_dir(&local_cache) {
+        return Some(local_cache);
+    }
+    None
 }
 
 /// Resolves a local Kokoro-82M directory, checking:
 /// 1. Explicit `--model-dir` path
-/// 2. Existing HuggingFace hub snapshot in `$HF_HOME/hub/models--hexgrad--Kokoro-82M/snapshots/*`
+/// 2. Existing HuggingFace hub snapshot (`refs/main` first, then `snapshots/*`)
 /// 3. Downloading `config.json` and `kokoro-v1_0.pth` into `~/.cache/murmur/kokoro-82m/` if needed.
 pub fn resolve_model_dir(explicit: Option<&Path>) -> Result<PathBuf> {
     if let Some(p) = explicit {
-        if p.join("kokoro-v1_0.pth").exists() && p.join("config.json").exists() {
+        if is_complete_model_dir(p) {
             return Ok(p.to_path_buf());
         }
         bail!(
@@ -124,25 +147,11 @@ pub fn resolve_model_dir(explicit: Option<&Path>) -> Result<PathBuf> {
             p.display()
         );
     }
-
-    let hf_snaps = hf_cache_dir().join("models--hexgrad--Kokoro-82M/snapshots");
-    if let Ok(entries) = fs::read_dir(&hf_snaps) {
-        let mut dirs: Vec<PathBuf> = entries
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.join("kokoro-v1_0.pth").exists() && p.join("config.json").exists())
-            .collect();
-        dirs.sort();
-        if let Some(snap) = dirs.pop() {
-            return Ok(snap);
-        }
+    if let Some(found) = find_existing_model_dir(None) {
+        return Ok(found);
     }
 
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_string());
-    let local_cache = PathBuf::from(home).join(".cache/murmur/kokoro-82m");
-    if local_cache.join("kokoro-v1_0.pth").exists() && local_cache.join("config.json").exists() {
-        return Ok(local_cache);
-    }
-
+    let local_cache = murmur_cache_dir().join("kokoro-82m");
     fs::create_dir_all(local_cache.join("voices"))?;
     download_hf_file(
         DEFAULT_REPO_ID,
@@ -184,7 +193,8 @@ pub fn download_hf_file(repo_id: &str, filename: &str, dest: &Path) -> Result<()
     // Issue the initial HF request without auto-redirect so we capture `x-linked-etag` (the true
     // LFS SHA-256) from huggingface.co and never forward `HF_TOKEN` to third-party CDN hosts.
     let no_redirect_agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_global(Some(Duration::from_secs(600)))
+        .timeout_connect(Some(Duration::from_secs(30)))
+        .timeout_recv_response(Some(Duration::from_secs(60)))
         .max_redirects(0)
         .http_status_as_error(false)
         .build()
@@ -215,7 +225,9 @@ pub fn download_hf_file(repo_id: &str, filename: &str, dest: &Path) -> Result<()
             format!("https://huggingface.co{loc}")
         };
         let cdn_agent: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_global(Some(Duration::from_secs(600)))
+            .timeout_connect(Some(Duration::from_secs(30)))
+            .timeout_recv_response(Some(Duration::from_secs(60)))
+            .timeout_per_call(Some(Duration::from_secs(1800)))
             .build()
             .into();
         cdn_agent

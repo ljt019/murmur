@@ -305,15 +305,10 @@ pub fn init_device(device_id: i32) -> Result<GpuInfo> {
             .to_string_lossy()
             .into_owned()
     };
-    let (arch, arch_code) = parse_gfx_arch(&arch_raw);
-    let (free, total) = mem_info()?;
+    let (arch, _) = parse_gfx_arch(&arch_raw);
     Ok(GpuInfo {
-        device_id,
         arch,
-        arch_code,
         sm_count: props.multiProcessorCount,
-        free_bytes: free,
-        total_bytes: total,
     })
 }
 

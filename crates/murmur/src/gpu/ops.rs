@@ -1,7 +1,9 @@
 //! Typed host wrappers over `murmur-kernels` and W8A8 INT8 Tensor-Core GEMM dispatch.
 
 use super::launch::kernels;
-use super::{DevPtr, DeviceView, DeviceViewMut, Stream, bf16, check_len, dev_ptr, opt_ptr};
+use super::{
+    DevPtr, DeviceView, DeviceViewMut, Stream, bf16, check_len, dev_ptr, dev_ptr_mut, opt_ptr,
+};
 use anyhow::{Result, bail};
 
 pub fn albert_embed_norm(
@@ -28,11 +30,9 @@ pub fn albert_embed_norm(
         dev_ptr(&type_emb0),
         dev_ptr(&ln_w),
         dev_ptr(&ln_b),
-        dev_ptr(&out),
+        dev_ptr_mut(&mut out),
         eps,
-    )?;
-    let _ = &mut out;
-    Ok(())
+    )
 }
 
 pub fn embed_lookup(
@@ -51,11 +51,9 @@ pub fn embed_lookup(
         stream,
         dev_ptr(&ids),
         dev_ptr(&emb),
-        dev_ptr(&out),
+        dev_ptr_mut(&mut out),
         dim as i32,
-    )?;
-    let _ = &mut out;
-    Ok(())
+    )
 }
 
 pub fn layernorm(
@@ -81,13 +79,11 @@ pub fn layernorm(
         opt_ptr(&residual),
         opt_ptr(&gamma),
         opt_ptr(&beta),
-        dev_ptr(&out),
+        dev_ptr_mut(&mut out),
         c_dim as i32,
         eps,
         lrelu_slope,
-    )?;
-    let _ = &mut out;
-    Ok(())
+    )
 }
 
 /// In-place `res_and_out = LayerNorm(x + res_and_out)`.
@@ -104,7 +100,7 @@ pub fn layernorm_add_inplace(
 ) -> Result<()> {
     check_len("layernorm x", x.len(), t_len * c_dim)?;
     check_len("layernorm out", res_and_out.len(), t_len * c_dim)?;
-    let p = dev_ptr(&res_and_out);
+    let p = dev_ptr_mut(&mut res_and_out);
     kernels::layernorm_f32(
         t_len as u32,
         256u32,
@@ -118,9 +114,7 @@ pub fn layernorm_add_inplace(
         c_dim as i32,
         eps,
         lrelu_slope,
-    )?;
-    let _ = &mut res_and_out;
-    Ok(())
+    )
 }
 
 pub fn ada_layernorm_concat_style(
@@ -143,13 +137,11 @@ pub fn ada_layernorm_concat_style(
         dev_ptr(&x),
         dev_ptr(&gamma_beta),
         dev_ptr(&style),
-        dev_ptr(&out),
+        dev_ptr_mut(&mut out),
         c_dim as i32,
         s_dim as i32,
         eps,
-    )?;
-    let _ = &mut out;
-    Ok(())
+    )
 }
 
 pub fn concat_style(
@@ -169,12 +161,10 @@ pub fn concat_style(
         stream,
         dev_ptr(&x),
         dev_ptr(&style),
-        dev_ptr(&out),
+        dev_ptr_mut(&mut out),
         c_dim as i32,
         s_dim as i32,
-    )?;
-    let _ = &mut out;
-    Ok(())
+    )
 }
 
 /// `act`: 0 = none, 1 = gelu_new, 2 = leaky_relu(slope).
@@ -197,15 +187,13 @@ pub fn add_bias_act(
         256u32,
         0,
         stream,
-        dev_ptr(&x),
+        dev_ptr_mut(&mut x),
         opt_ptr(&bias),
         n as i32,
         c_dim as i32,
         act,
         slope,
-    )?;
-    let _ = &mut x;
-    Ok(())
+    )
 }
 
 pub fn sigmoid_sum_dur(
@@ -222,12 +210,10 @@ pub fn sigmoid_sum_dur(
         0,
         stream,
         dev_ptr(&logits),
-        dev_ptr(&pred_dur),
+        dev_ptr_mut(&mut pred_dur),
         max_dur as i32,
         1.0 / speed,
-    )?;
-    let _ = &mut pred_dur;
-    Ok(())
+    )
 }
 
 pub fn align_repeat(
@@ -246,11 +232,9 @@ pub fn align_repeat(
         stream,
         dev_ptr(&src),
         dev_ptr(&frame_to_tok),
-        dev_ptr(&dst),
+        dev_ptr_mut(&mut dst),
         c_dim as i32,
-    )?;
-    let _ = &mut dst;
-    Ok(())
+    )
 }
 
 /// Fused InstanceNorm1d + affine `(1+gamma)*x + beta` + activation (`act=0` none, `1` LeakyReLU, `2` Snake1D).
@@ -275,13 +259,16 @@ pub fn adain1d_act(
     check_len("adain inv_std", inv_std.len(), c_dim)?;
     check_len("adain out", out.len(), n_total)?;
 
+    let p_partials = dev_ptr_mut(&mut partials);
+    let p_mean = dev_ptr_mut(&mut mean);
+    let p_inv_std = dev_ptr_mut(&mut inv_std);
     kernels::adain_stats_partials(
         (c_dim.div_ceil(32) as u32, num_t_blocks as u32),
         256u32,
         0,
         stream,
         dev_ptr(&x),
-        dev_ptr(&partials),
+        p_partials,
         t_len as i32,
         c_dim as i32,
     )?;
@@ -290,9 +277,9 @@ pub fn adain1d_act(
         256u32,
         0,
         stream,
-        dev_ptr(&partials),
-        dev_ptr(&mean),
-        dev_ptr(&inv_std),
+        p_partials,
+        p_mean,
+        p_inv_std,
         c_dim as i32,
         num_t_blocks as i32,
         1e-5f32,
@@ -303,18 +290,16 @@ pub fn adain1d_act(
         0,
         stream,
         dev_ptr(&x),
-        dev_ptr(&mean),
-        dev_ptr(&inv_std),
+        p_mean,
+        p_inv_std,
         dev_ptr(&gamma_beta),
         opt_ptr(&alpha),
-        dev_ptr(&out),
+        dev_ptr_mut(&mut out),
         n_total as i32,
         c_dim as i32,
         act,
         slope,
-    )?;
-    let _ = (&mut partials, &mut mean, &mut inv_std, &mut out);
-    Ok(())
+    )
 }
 
 pub fn add_scaled(
@@ -333,12 +318,10 @@ pub fn add_scaled(
         stream,
         dev_ptr(&a),
         dev_ptr(&b),
-        dev_ptr(&out),
+        dev_ptr_mut(&mut out),
         n as i32,
         scale,
-    )?;
-    let _ = &mut out;
-    Ok(())
+    )
 }
 
 /// In-place `a_and_out = (a_and_out + b) * scale`.
@@ -351,7 +334,7 @@ pub fn add_scaled_inplace(
 ) -> Result<()> {
     check_len("add_scaled_inplace a", a_and_out.len(), n)?;
     check_len("add_scaled_inplace b", b.len(), n)?;
-    let p = dev_ptr(&a_and_out);
+    let p = dev_ptr_mut(&mut a_and_out);
     kernels::add_scaled_f32(
         n.div_ceil(256) as u32,
         256u32,
@@ -362,9 +345,7 @@ pub fn add_scaled_inplace(
         p,
         n as i32,
         scale,
-    )?;
-    let _ = &mut a_and_out;
-    Ok(())
+    )
 }
 
 pub fn add3_div3(
@@ -384,11 +365,9 @@ pub fn add3_div3(
         dev_ptr(&a),
         dev_ptr(&b),
         dev_ptr(&c),
-        dev_ptr(&out),
+        dev_ptr_mut(&mut out),
         n as i32,
-    )?;
-    let _ = &mut out;
-    Ok(())
+    )
 }
 
 pub fn nearest_upsample2x(
@@ -406,12 +385,10 @@ pub fn nearest_upsample2x(
         0,
         stream,
         dev_ptr(&src),
-        dev_ptr(&dst),
+        dev_ptr_mut(&mut dst),
         t_in as i32,
         c_dim as i32,
-    )?;
-    let _ = &mut dst;
-    Ok(())
+    )
 }
 
 pub fn reflection_pad_left1(
@@ -429,12 +406,10 @@ pub fn reflection_pad_left1(
         0,
         stream,
         dev_ptr(&src),
-        dev_ptr(&dst),
+        dev_ptr_mut(&mut dst),
         t_in as i32,
         c_dim as i32,
-    )?;
-    let _ = &mut dst;
-    Ok(())
+    )
 }
 
 pub fn concat_channels3(
@@ -458,14 +433,12 @@ pub fn concat_channels3(
         dev_ptr(&a),
         dev_ptr(&b),
         dev_ptr(&c_in),
-        dev_ptr(&out),
+        dev_ptr_mut(&mut out),
         t_len as i32,
         c0 as i32,
         c1 as i32,
         c2 as i32,
-    )?;
-    let _ = &mut out;
-    Ok(())
+    )
 }
 
 pub fn concat_channels4(
@@ -492,15 +465,13 @@ pub fn concat_channels4(
         dev_ptr(&b),
         dev_ptr(&c_in),
         dev_ptr(&d_in),
-        dev_ptr(&out),
+        dev_ptr_mut(&mut out),
         t_len as i32,
         c0 as i32,
         c1 as i32,
         c2 as i32,
         c3 as i32,
-    )?;
-    let _ = &mut out;
-    Ok(())
+    )
 }
 
 pub fn albert_mha(
@@ -520,12 +491,10 @@ pub fn albert_mha(
         dev_ptr(&q),
         dev_ptr(&k),
         dev_ptr(&v),
-        dev_ptr(&out),
+        dev_ptr_mut(&mut out),
         seq_len as i32,
         hidden as i32,
-    )?;
-    let _ = &mut out;
-    Ok(())
+    )
 }
 
 pub fn bilstm_h256(
@@ -541,8 +510,10 @@ pub fn bilstm_h256(
     seq_len: usize,
 ) -> Result<()> {
     check_len("bilstm out", out.len(), seq_len * 512)?;
-    let pa = dev_ptr(&h_a);
-    let pb = dev_ptr(&h_b);
+    let pa = dev_ptr_mut(&mut h_a);
+    let pb = dev_ptr_mut(&mut h_b);
+    let pc = dev_ptr_mut(&mut c_state);
+    let po = dev_ptr_mut(&mut out);
     for step in 0..seq_len {
         let (h_prev, h_next) = if step % 2 == 0 { (pa, pb) } else { (pb, pa) };
         kernels::bilstm_step_h256(
@@ -556,14 +527,29 @@ pub fn bilstm_h256(
             dev_ptr(&w_hh_bwd),
             h_prev,
             h_next,
-            dev_ptr(&c_state),
-            dev_ptr(&out),
+            pc,
+            po,
             step as i32,
             seq_len as i32,
         )?;
     }
-    let _ = (&mut h_a, &mut h_b, &mut c_state, &mut out);
     Ok(())
+}
+
+fn im2col_block_size(c_in: usize, k_pad: usize) -> u32 {
+    if c_in.is_multiple_of(4) && k_pad.is_multiple_of(4) {
+        if c_in <= 128 {
+            32
+        } else if c_in <= 256 {
+            64
+        } else {
+            256
+        }
+    } else if c_in <= 128 {
+        128
+    } else {
+        256
+    }
 }
 
 pub fn im2col_f32(
@@ -580,26 +566,13 @@ pub fn im2col_f32(
     k_pad: usize,
 ) -> Result<()> {
     check_len("im2col_f32 dst", dst.len(), t_out * k_pad)?;
-    let block = if c_in.is_multiple_of(4) && k_pad.is_multiple_of(4) {
-        if c_in <= 128 {
-            32u32
-        } else if c_in <= 256 {
-            64u32
-        } else {
-            256u32
-        }
-    } else if c_in <= 128 {
-        128u32
-    } else {
-        256u32
-    };
     kernels::im2col_f32(
         t_out as u32,
-        block,
+        im2col_block_size(c_in, k_pad),
         0,
         stream,
         dev_ptr(&src),
-        dev_ptr(&dst),
+        dev_ptr_mut(&mut dst),
         t_in as i32,
         c_in as i32,
         kernel as i32,
@@ -607,9 +580,7 @@ pub fn im2col_f32(
         pad as i32,
         dil as i32,
         k_pad as i32,
-    )?;
-    let _ = &mut dst;
-    Ok(())
+    )
 }
 
 pub fn im2col_bf16(
@@ -626,26 +597,13 @@ pub fn im2col_bf16(
     k_pad: usize,
 ) -> Result<()> {
     check_len("im2col_bf16 dst", dst.len(), t_out * k_pad)?;
-    let block = if c_in.is_multiple_of(4) && k_pad.is_multiple_of(4) {
-        if c_in <= 128 {
-            32u32
-        } else if c_in <= 256 {
-            64u32
-        } else {
-            256u32
-        }
-    } else if c_in <= 128 {
-        128u32
-    } else {
-        256u32
-    };
     kernels::im2col_bf16(
         t_out as u32,
-        block,
+        im2col_block_size(c_in, k_pad),
         0,
         stream,
         dev_ptr(&src),
-        dev_ptr(&dst),
+        dev_ptr_mut(&mut dst),
         t_in as i32,
         c_in as i32,
         kernel as i32,
@@ -653,9 +611,7 @@ pub fn im2col_bf16(
         pad as i32,
         dil as i32,
         k_pad as i32,
-    )?;
-    let _ = &mut dst;
-    Ok(())
+    )
 }
 
 pub fn im2col_quant_i8(
@@ -689,8 +645,8 @@ pub fn im2col_quant_i8(
         0,
         stream,
         dev_ptr(&src),
-        dev_ptr(&dst_q),
-        dev_ptr(&sx),
+        dev_ptr_mut(&mut dst_q),
+        dev_ptr_mut(&mut sx),
         t_in as i32,
         t_out as i32,
         c_in as i32,
@@ -699,9 +655,7 @@ pub fn im2col_quant_i8(
         pad as i32,
         dil as i32,
         k_pad as i32,
-    )?;
-    let _ = (&mut dst_q, &mut sx);
-    Ok(())
+    )
 }
 
 pub fn quantize_rows_i8(
@@ -721,13 +675,11 @@ pub fn quantize_rows_i8(
         0,
         stream,
         dev_ptr(&src),
-        dev_ptr(&dst_q),
-        dev_ptr(&sx),
+        dev_ptr_mut(&mut dst_q),
+        dev_ptr_mut(&mut sx),
         k_in as i32,
         k_pad as i32,
-    )?;
-    let _ = (&mut dst_q, &mut sx);
-    Ok(())
+    )
 }
 
 pub fn cast_f32_to_bf16(
@@ -743,11 +695,9 @@ pub fn cast_f32_to_bf16(
         0,
         stream,
         dev_ptr(&src),
-        dev_ptr(&dst),
+        dev_ptr_mut(&mut dst),
         n as i32,
-    )?;
-    let _ = &mut dst;
-    Ok(())
+    )
 }
 
 pub fn col2im_f32(
@@ -770,16 +720,14 @@ pub fn col2im_f32(
         stream,
         dev_ptr(&col),
         opt_ptr(&bias),
-        dev_ptr(&dst),
+        dev_ptr_mut(&mut dst),
         t_in as i32,
         t_out as i32,
         c_out as i32,
         kernel as i32,
         stride as i32,
         pad as i32,
-    )?;
-    let _ = &mut dst;
-    Ok(())
+    )
 }
 
 pub fn depthwise_conv_transpose1d_s2_k3(
@@ -800,12 +748,10 @@ pub fn depthwise_conv_transpose1d_s2_k3(
         dev_ptr(&src),
         dev_ptr(&w),
         opt_ptr(&bias),
-        dev_ptr(&dst),
+        dev_ptr_mut(&mut dst),
         t_in as i32,
         c_dim as i32,
-    )?;
-    let _ = &mut dst;
-    Ok(())
+    )
 }
 
 pub fn conv1d_direct(
@@ -832,7 +778,7 @@ pub fn conv1d_direct(
         dev_ptr(&src),
         dev_ptr(&w),
         opt_ptr(&bias),
-        dev_ptr(&dst),
+        dev_ptr_mut(&mut dst),
         t_in as i32,
         t_out as i32,
         c_in as i32,
@@ -841,9 +787,7 @@ pub fn conv1d_direct(
         stride as i32,
         pad as i32,
         dil as i32,
-    )?;
-    let _ = &mut dst;
-    Ok(())
+    )
 }
 
 pub fn sinegen_and_stft(
@@ -863,25 +807,19 @@ pub fn sinegen_and_stft(
     check_len("sinegen har_source", har_source.len(), t_audio)?;
     check_len("sinegen har", har.len(), n_frames * 22)?;
 
-    kernels::sinegen_cumsum_phase(
-        1u32,
-        32u32,
-        0,
-        stream,
-        dev_ptr(&f0),
-        dev_ptr(&phase_low),
-        f0_len as i32,
-    )?;
+    let p_phase = dev_ptr_mut(&mut phase_low);
+    let p_har_src = dev_ptr_mut(&mut har_source);
+    kernels::sinegen_cumsum_phase(1u32, 32u32, 0, stream, dev_ptr(&f0), p_phase, f0_len as i32)?;
     kernels::sinegen_synth_har(
         t_audio.div_ceil(256) as u32,
         256u32,
         0,
         stream,
         dev_ptr(&f0),
-        dev_ptr(&phase_low),
+        p_phase,
         dev_ptr(&l_weight),
         dev_ptr(&l_bias),
-        dev_ptr(&har_source),
+        p_har_src,
         f0_len as i32,
         t_audio as i32,
         seed,
@@ -891,13 +829,11 @@ pub fn sinegen_and_stft(
         32u32,
         0,
         stream,
-        dev_ptr(&har_source),
-        dev_ptr(&har),
+        p_har_src,
+        dev_ptr_mut(&mut har),
         t_audio as i32,
         n_frames as i32,
-    )?;
-    let _ = (&mut phase_low, &mut har_source, &mut har);
-    Ok(())
+    )
 }
 
 pub fn istft_inverse(
@@ -914,13 +850,28 @@ pub fn istft_inverse(
         0,
         stream,
         dev_ptr(&post_out),
-        dev_ptr(&audio),
+        dev_ptr_mut(&mut audio),
         n_frames as i32,
         t_audio as i32,
-    )?;
-    let _ = &mut audio;
-    Ok(())
+    )
 }
+
+type GemmW8A8Fn = fn(
+    (u32, u32),
+    u32,
+    usize,
+    &Stream,
+    DevPtr,
+    DevPtr,
+    DevPtr,
+    DevPtr,
+    DevPtr,
+    DevPtr,
+    DevPtr,
+    i32,
+    i32,
+    i32,
+) -> Result<()>;
 
 /// Fused W8A8 INT8 Tensor-Core GEMM outputting `f32`:
 /// `y[m, n] = (x_q[m, k] @ w_q[n, k]^T) * sx[m] * sw[n] + bias[n] + res[m, n]`.
@@ -950,23 +901,8 @@ pub fn gemm_w8a8_i8_f32(
     check_len("gemm_w8a8 sw", sw.len(), n)?;
     check_len("gemm_w8a8 y", y.len(), m * n)?;
 
-    let px = dev_ptr(&x_q);
-    let psx = dev_ptr(&sx);
-    let pw = dev_ptr(&w_q);
-    let psw = dev_ptr(&sw);
-    let pb: DevPtr = opt_ptr(&bias);
-    let pr: DevPtr = opt_ptr(&res);
-    let py = dev_ptr(&y);
-
     #[cfg(feature = "cuda")]
-    {
-        // Tile selection tuned for Kokoro's shapes (sm_86 / sm_89 / sm_120):
-        // C0: 64x128, 4 stages, 128 threads, smem = 4*(64+128)*64 = 49152
-        // C1: 128x128, 4 stages, 256 threads, smem = 4*(128+128)*64 = 65536
-        // C2: 128x256, 3 stages, 256 threads, smem = 3*(128+256)*64 = 73728
-        // C3: 256x128, 3 stages, 256 threads, smem = 3*(256+128)*64 = 73728
-        // C4: 64x64,   4 stages, 128 threads, smem = 4*(64+64)*64  = 32768
-        // C5: 32x64,   4 stages, 128 threads, smem = 4*(32+64)*64  = 24576
+    let (launch, bm, bn, threads, stages): (GemmW8A8Fn, usize, usize, u32, usize) = {
         // Optional env override for W8A8 tile tuning on Stage 0/1 Generator shapes.
         static FORCED_CFG: std::sync::OnceLock<Option<u8>> = std::sync::OnceLock::new();
         let forced = *FORCED_CFG.get_or_init(|| {
@@ -977,229 +913,53 @@ pub fn gemm_w8a8_i8_f32(
         // Tile selection tuned for Kokoro's shapes (sm_86 / sm_89 / sm_120):
         // C0 (64x128, 4 stages, 128 threads, 48 KB smem -> 2 blocks/SM on sm_86) wins across
         // all Generator & Decoder shapes with N >= 128.
-        let cfg: u8 = if let Some(c) = forced {
-            c
-        } else if m >= 48 && n >= 128 {
+        let cfg = forced.unwrap_or(if m >= 48 && n >= 128 {
             0
         } else if m >= 48 {
             4
         } else {
             5
-        };
+        });
         match cfg {
-            3 => {
-                let (bm, bn, threads, smem) = (256usize, 128usize, 256u32, 3 * (256 + 128) * 64);
-                kernels::gemm_w8a8_i8_c3(
-                    (m.div_ceil(bm) as u32, n.div_ceil(bn) as u32),
-                    threads,
-                    smem,
-                    stream,
-                    px,
-                    psx,
-                    pw,
-                    psw,
-                    pb,
-                    pr,
-                    py,
-                    m as i32,
-                    n as i32,
-                    k as i32,
-                )?;
-            }
-            2 => {
-                let (bm, bn, threads, smem) = (128usize, 256usize, 256u32, 3 * (128 + 256) * 64);
-                kernels::gemm_w8a8_i8_c2(
-                    (m.div_ceil(bm) as u32, n.div_ceil(bn) as u32),
-                    threads,
-                    smem,
-                    stream,
-                    px,
-                    psx,
-                    pw,
-                    psw,
-                    pb,
-                    pr,
-                    py,
-                    m as i32,
-                    n as i32,
-                    k as i32,
-                )?;
-            }
-            1 => {
-                let (bm, bn, threads, smem) = (128usize, 128usize, 256u32, 4 * (128 + 128) * 64);
-                kernels::gemm_w8a8_i8_c1(
-                    (m.div_ceil(bm) as u32, n.div_ceil(bn) as u32),
-                    threads,
-                    smem,
-                    stream,
-                    px,
-                    psx,
-                    pw,
-                    psw,
-                    pb,
-                    pr,
-                    py,
-                    m as i32,
-                    n as i32,
-                    k as i32,
-                )?;
-            }
-            0 => {
-                let (bm, bn, threads, smem) = (64usize, 128usize, 128u32, 4 * (64 + 128) * 64);
-                kernels::gemm_w8a8_i8_c0(
-                    (m.div_ceil(bm) as u32, n.div_ceil(bn) as u32),
-                    threads,
-                    smem,
-                    stream,
-                    px,
-                    psx,
-                    pw,
-                    psw,
-                    pb,
-                    pr,
-                    py,
-                    m as i32,
-                    n as i32,
-                    k as i32,
-                )?;
-            }
-            4 => {
-                let (bm, bn, threads, smem) = (64usize, 64usize, 128u32, 4 * (64 + 64) * 64);
-                kernels::gemm_w8a8_i8_c4(
-                    (m.div_ceil(bm) as u32, n.div_ceil(bn) as u32),
-                    threads,
-                    smem,
-                    stream,
-                    px,
-                    psx,
-                    pw,
-                    psw,
-                    pb,
-                    pr,
-                    py,
-                    m as i32,
-                    n as i32,
-                    k as i32,
-                )?;
-            }
-            _ => {
-                let (bm, bn, threads, smem) = (32usize, 64usize, 128u32, 4 * (32 + 64) * 64);
-                kernels::gemm_w8a8_i8_c5(
-                    (m.div_ceil(bm) as u32, n.div_ceil(bn) as u32),
-                    threads,
-                    smem,
-                    stream,
-                    px,
-                    psx,
-                    pw,
-                    psw,
-                    pb,
-                    pr,
-                    py,
-                    m as i32,
-                    n as i32,
-                    k as i32,
-                )?;
-            }
+            3 => (kernels::gemm_w8a8_i8_c3, 256, 128, 256, 3),
+            2 => (kernels::gemm_w8a8_i8_c2, 128, 256, 256, 3),
+            1 => (kernels::gemm_w8a8_i8_c1, 128, 128, 256, 4),
+            0 => (kernels::gemm_w8a8_i8_c0, 64, 128, 128, 4),
+            4 => (kernels::gemm_w8a8_i8_c4, 64, 64, 128, 4),
+            _ => (kernels::gemm_w8a8_i8_c5, 32, 64, 128, 4),
         }
-    }
+    };
 
     #[cfg(feature = "rocm")]
-    {
+    let (launch, bm, bn, threads, stages): (GemmW8A8Fn, usize, usize, u32, usize) = {
         // RDNA 3.5 gfx1151 WMMA tiles (2 stages * (BM + BN) * 64 bytes LDS):
         if m >= 512 && n >= 256 {
-            let (bm, bn, threads, smem) = (128usize, 256usize, 256u32, 2 * (128 + 256) * 64);
-            kernels::gemm_w8a8_i8_c2(
-                (m.div_ceil(bm) as u32, n.div_ceil(bn) as u32),
-                threads,
-                smem,
-                stream,
-                px,
-                psx,
-                pw,
-                psw,
-                pb,
-                pr,
-                py,
-                m as i32,
-                n as i32,
-                k as i32,
-            )?;
+            (kernels::gemm_w8a8_i8_c2, 128, 256, 256, 2)
         } else if m >= 128 && n >= 128 {
-            let (bm, bn, threads, smem) = (128usize, 128usize, 256u32, 2 * (128 + 128) * 64);
-            kernels::gemm_w8a8_i8_c1(
-                (m.div_ceil(bm) as u32, n.div_ceil(bn) as u32),
-                threads,
-                smem,
-                stream,
-                px,
-                psx,
-                pw,
-                psw,
-                pb,
-                pr,
-                py,
-                m as i32,
-                n as i32,
-                k as i32,
-            )?;
+            (kernels::gemm_w8a8_i8_c1, 128, 128, 256, 2)
         } else if m >= 48 && n >= 128 {
-            let (bm, bn, threads, smem) = (64usize, 128usize, 128u32, 2 * (64 + 128) * 64);
-            kernels::gemm_w8a8_i8_c0(
-                (m.div_ceil(bm) as u32, n.div_ceil(bn) as u32),
-                threads,
-                smem,
-                stream,
-                px,
-                psx,
-                pw,
-                psw,
-                pb,
-                pr,
-                py,
-                m as i32,
-                n as i32,
-                k as i32,
-            )?;
+            (kernels::gemm_w8a8_i8_c0, 64, 128, 128, 2)
         } else if m >= 48 {
-            let (bm, bn, threads, smem) = (64usize, 64usize, 128u32, 2 * (64 + 64) * 64);
-            kernels::gemm_w8a8_i8_c3(
-                (m.div_ceil(bm) as u32, n.div_ceil(bn) as u32),
-                threads,
-                smem,
-                stream,
-                px,
-                psx,
-                pw,
-                psw,
-                pb,
-                pr,
-                py,
-                m as i32,
-                n as i32,
-                k as i32,
-            )?;
+            (kernels::gemm_w8a8_i8_c3, 64, 64, 128, 2)
         } else {
-            let (bm, bn, threads, smem) = (32usize, 64usize, 128u32, 2 * (32 + 64) * 64);
-            kernels::gemm_w8a8_i8_c4(
-                (m.div_ceil(bm) as u32, n.div_ceil(bn) as u32),
-                threads,
-                smem,
-                stream,
-                px,
-                psx,
-                pw,
-                psw,
-                pb,
-                pr,
-                py,
-                m as i32,
-                n as i32,
-                k as i32,
-            )?;
+            (kernels::gemm_w8a8_i8_c4, 32, 64, 128, 2)
         }
-    }
+    };
 
-    let _ = &mut y;
-    Ok(())
+    launch(
+        (m.div_ceil(bm) as u32, n.div_ceil(bn) as u32),
+        threads,
+        stages * (bm + bn) * 64,
+        stream,
+        dev_ptr(&x_q),
+        dev_ptr(&sx),
+        dev_ptr(&w_q),
+        dev_ptr(&sw),
+        opt_ptr(&bias),
+        opt_ptr(&res),
+        dev_ptr_mut(&mut y),
+        m as i32,
+        n as i32,
+        k as i32,
+    )
 }

@@ -70,14 +70,9 @@ pub fn init_device(device_id: i32) -> Result<GpuInfo> {
     let (major, minor) = ctx.compute_capability()?;
     let arch_code = major * 10 + minor;
     let sms = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?;
-    let (free, total) = mem_info()?;
     Ok(GpuInfo {
-        device_id,
         arch: format!("sm_{arch_code}"),
-        arch_code,
         sm_count: sms,
-        free_bytes: free,
-        total_bytes: total,
     })
 }
 

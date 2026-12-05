@@ -7,32 +7,20 @@
 use loqui_g2p::numbers::cardinal;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct NormalizationOptions {
-    #[serde(default = "default_true")]
     pub normalize: bool,
-    #[serde(default)]
     pub unit_normalization: bool,
-    #[serde(default = "default_true")]
     pub url_normalization: bool,
-    #[serde(default = "default_true")]
     pub email_normalization: bool,
-    #[serde(default = "default_true")]
     pub optional_pluralization_normalization: bool,
-    #[serde(default = "default_true")]
     pub phone_normalization: bool,
-    #[serde(default = "default_true")]
     pub caps_normalization: bool,
-    #[serde(default = "default_true")]
     pub replace_remaining_symbols: bool,
-    #[serde(default)]
     pub remove_emoji: bool,
-}
-
-fn default_true() -> bool {
-    true
 }
 
 impl Default for NormalizationOptions {
@@ -50,6 +38,33 @@ impl Default for NormalizationOptions {
         }
     }
 }
+
+static EMAIL_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?i)\b([a-z0-9._%+-]{1,64})@([a-z0-9.-]{1,253}\.[a-z]{2,})\b").unwrap()
+});
+static URL_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b(https?://|www\.)([^\s]+)").unwrap());
+static PHONE_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?:\+?(\d{1,2})[ .-]?)?\(?(\d{3})\)?[\s.-](\d{3})[\s.-](\d{4})\b").unwrap()
+});
+static DR_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bD[Rr]\.\s+([A-Z])").unwrap());
+static MR_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bMr\.\s+").unwrap());
+static MRS_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bMrs\.\s+").unwrap());
+static MS_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bMs\.\s+").unwrap());
+static TIME_RE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?i)\b(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\s*(am|pm))?\b").unwrap());
+static VER_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(\d+(?:\.\d+){2,})\b").unwrap());
+static MONEY_MULT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(-?)([$£€])(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)([kmbKMB])\b").unwrap()
+});
+static UNIT_RE: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"\b(\d+(?:\.\d+)?)\s*(GB|MB|KB|TB|GHz|MHz|kHz|Hz|ms|km|cm|mm|kg|mg|mph|kph)\b")
+        .unwrap()
+});
+static RANGE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(\d+)-(\d+)\b").unwrap());
+static DASH_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s?-{2,}\s?").unwrap());
+static CAPS_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b([A-Z]{6,})\b").unwrap());
+static WS_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[ \t]{2,}").unwrap());
 
 fn is_roman_numeral(s: &str) -> bool {
     !s.is_empty()
@@ -76,11 +91,7 @@ pub fn normalize_text(text: &str, opts: &NormalizationOptions) -> String {
     s = s.replace('\u{00a0}', " ");
 
     if opts.email_normalization {
-        static EMAIL_RE: OnceLock<Regex> = OnceLock::new();
-        let re = EMAIL_RE.get_or_init(|| {
-            Regex::new(r"(?i)\b([a-z0-9._%+-]{1,64})@([a-z0-9.-]{1,253}\.[a-z]{2,})\b").unwrap()
-        });
-        s = re
+        s = EMAIL_RE
             .replace_all(&s, |caps: &regex::Captures| {
                 let user = &caps[1];
                 let dom = caps[2].replace('.', " dot ");
@@ -90,9 +101,7 @@ pub fn normalize_text(text: &str, opts: &NormalizationOptions) -> String {
     }
 
     if opts.url_normalization {
-        static URL_RE: OnceLock<Regex> = OnceLock::new();
-        let re = URL_RE.get_or_init(|| Regex::new(r"(?i)\b(https?://|www\.)([^\s]+)").unwrap());
-        s = re
+        s = URL_RE
             .replace_all(&s, |caps: &regex::Captures| {
                 let proto = caps[1].to_ascii_lowercase();
                 let prefix = if proto.starts_with("https") {
@@ -102,7 +111,11 @@ pub fn normalize_text(text: &str, opts: &NormalizationOptions) -> String {
                 } else {
                     "www "
                 };
-                let rest = caps[2]
+                // Preserve sentence-ending punctuation attached to a URL (e.g. "https://x.com.")
+                let raw = &caps[2];
+                let trimmed = raw.trim_end_matches(['.', ',', '!', '?', ';', ')', ']']);
+                let trailing = &raw[trimmed.len()..];
+                let rest = trimmed
                     .replace('.', " dot ")
                     .replace('/', " slash ")
                     .replace('-', " dash ")
@@ -111,7 +124,7 @@ pub fn normalize_text(text: &str, opts: &NormalizationOptions) -> String {
                     .replace('?', " question mark ")
                     .replace('=', " equals ")
                     .replace('&', " and ");
-                format!("{prefix}{rest}")
+                format!("{prefix}{rest}{trailing}")
             })
             .into_owned();
     }
@@ -121,11 +134,7 @@ pub fn normalize_text(text: &str, opts: &NormalizationOptions) -> String {
     }
 
     if opts.phone_normalization {
-        static PHONE_RE: OnceLock<Regex> = OnceLock::new();
-        let re = PHONE_RE.get_or_init(|| {
-            Regex::new(r"(?:\+?(\d{1,2})[ .-]?)?\(?(\d{3})\)?[\s.-](\d{3})[\s.-](\d{4})\b").unwrap()
-        });
-        s = re
+        s = PHONE_RE
             .replace_all(&s, |caps: &regex::Captures| {
                 let mut groups = Vec::new();
                 for i in 1..=4 {
@@ -144,115 +153,74 @@ pub fn normalize_text(text: &str, opts: &NormalizationOptions) -> String {
     }
 
     // Titles (Dr., Mr., Mrs., Ms.)
-    {
-        static DR_RE: OnceLock<Regex> = OnceLock::new();
-        static MR_RE: OnceLock<Regex> = OnceLock::new();
-        static MRS_RE: OnceLock<Regex> = OnceLock::new();
-        static MS_RE: OnceLock<Regex> = OnceLock::new();
-        s = DR_RE
-            .get_or_init(|| Regex::new(r"\bD[Rr]\.\s+([A-Z])").unwrap())
-            .replace_all(&s, "Doctor $1")
-            .into_owned();
-        s = MR_RE
-            .get_or_init(|| Regex::new(r"\bMr\.\s+").unwrap())
-            .replace_all(&s, "Mister ")
-            .into_owned();
-        s = MRS_RE
-            .get_or_init(|| Regex::new(r"\bMrs\.\s+").unwrap())
-            .replace_all(&s, "Missus ")
-            .into_owned();
-        s = MS_RE
-            .get_or_init(|| Regex::new(r"\bMs\.\s+").unwrap())
-            .replace_all(&s, "Miss ")
-            .into_owned();
-    }
+    s = DR_RE.replace_all(&s, "Doctor $1").into_owned();
+    s = MR_RE.replace_all(&s, "Mister ").into_owned();
+    s = MRS_RE.replace_all(&s, "Missus ").into_owned();
+    s = MS_RE.replace_all(&s, "Miss ").into_owned();
 
     // Times like 3:05 pm, 12:30, 9:00
-    {
-        static TIME_RE: OnceLock<Regex> = OnceLock::new();
-        let re = TIME_RE.get_or_init(|| {
-            Regex::new(r"(?i)\b(\d{1,2}):(\d{2})(?::(\d{2}))?(?:\s*(am|pm))?\b").unwrap()
-        });
-        s = re
-            .replace_all(&s, |caps: &regex::Captures| {
-                let h: u64 = caps[1].parse().unwrap_or(0);
-                let m: u64 = caps[2].parse().unwrap_or(0);
-                let mut parts = vec![cardinal(h)];
-                if m > 0 && m < 10 {
-                    parts.push(format!("oh {}", cardinal(m)));
-                } else if m >= 10 {
-                    parts.push(cardinal(m));
-                } else if caps.get(3).is_none() && caps.get(4).is_none() {
-                    parts.push("o'clock".to_string());
-                }
-                if let Some(sec_m) = caps.get(3) {
-                    let sec: u64 = sec_m.as_str().parse().unwrap_or(0);
-                    let sw = if sec == 1 { "second" } else { "seconds" };
-                    parts.push(format!("and {} {sw}", cardinal(sec)));
-                }
-                if let Some(ampm) = caps.get(4) {
-                    parts.push(ampm.as_str().to_ascii_uppercase());
-                }
-                parts.join(" ")
-            })
-            .into_owned();
-    }
+    s = TIME_RE
+        .replace_all(&s, |caps: &regex::Captures| {
+            let h: u64 = caps[1].parse().unwrap_or(0);
+            let m: u64 = caps[2].parse().unwrap_or(0);
+            let mut parts = vec![cardinal(h)];
+            if m > 0 && m < 10 {
+                parts.push(format!("oh {}", cardinal(m)));
+            } else if m >= 10 {
+                parts.push(cardinal(m));
+            } else if caps.get(3).is_none() && caps.get(4).is_none() {
+                parts.push("o'clock".to_string());
+            }
+            if let Some(sec_m) = caps.get(3) {
+                let sec: u64 = sec_m.as_str().parse().unwrap_or(0);
+                let sw = if sec == 1 { "second" } else { "seconds" };
+                parts.push(format!("and {} {sw}", cardinal(sec)));
+            }
+            if let Some(ampm) = caps.get(4) {
+                parts.push(ampm.as_str().to_ascii_uppercase());
+            }
+            parts.join(" ")
+        })
+        .into_owned();
 
     // Version numbers (e.g. 2.0.1)
-    {
-        static VER_RE: OnceLock<Regex> = OnceLock::new();
-        let re = VER_RE.get_or_init(|| Regex::new(r"\b(\d+(?:\.\d+){2,})\b").unwrap());
-        s = re
-            .replace_all(&s, |caps: &regex::Captures| {
-                caps[1]
-                    .split('.')
-                    .map(|p| {
-                        p.parse::<u64>()
-                            .map(cardinal)
-                            .unwrap_or_else(|_| p.to_string())
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" point ")
-            })
-            .into_owned();
-    }
+    s = VER_RE
+        .replace_all(&s, |caps: &regex::Captures| {
+            caps[1]
+                .split('.')
+                .map(|p| {
+                    p.parse::<u64>()
+                        .map(cardinal)
+                        .unwrap_or_else(|_| p.to_string())
+                })
+                .collect::<Vec<_>>()
+                .join(" point ")
+        })
+        .into_owned();
 
     // Currency multipliers ($100k, €5.5M, £2B); plain currencies ($19.99, £5) are handled by loqui-g2p.
-    {
-        static MONEY_MULT_RE: OnceLock<Regex> = OnceLock::new();
-        let re = MONEY_MULT_RE.get_or_init(|| {
-            Regex::new(r"(-?)([$£€])(\d{1,3}(?:,\d{3})+|\d+(?:\.\d+)?)([kmbKMB])\b").unwrap()
-        });
-        s = re
-            .replace_all(&s, |caps: &regex::Captures| {
-                let sign = if caps[1].is_empty() { "" } else { "minus " };
-                let unit = match &caps[2] {
-                    "$" => "dollars",
-                    "£" => "pounds",
-                    "€" => "euros",
-                    _ => "dollars",
-                };
-                let scale = match caps[4].to_ascii_lowercase().as_str() {
-                    "k" => "thousand",
-                    "m" => "million",
-                    "b" => "billion",
-                    _ => "",
-                };
-                format!("{sign}{} {scale} {unit}", &caps[3])
-            })
-            .into_owned();
-    }
+    s = MONEY_MULT_RE
+        .replace_all(&s, |caps: &regex::Captures| {
+            let sign = if caps[1].is_empty() { "" } else { "minus " };
+            let unit = match &caps[2] {
+                "$" => "dollars",
+                "£" => "pounds",
+                "€" => "euros",
+                _ => "dollars",
+            };
+            let scale = match caps[4].to_ascii_lowercase().as_str() {
+                "k" => "thousand",
+                "m" => "million",
+                "b" => "billion",
+                _ => "",
+            };
+            format!("{sign}{} {scale} {unit}", &caps[3])
+        })
+        .into_owned();
 
     // Optional unit normalization (e.g. 10KB -> 10 kilobytes, 5ms -> 5 milliseconds)
     if opts.unit_normalization {
-        static UNIT_RE: OnceLock<Regex> = OnceLock::new();
-        let re = UNIT_RE.get_or_init(|| {
-            Regex::new(
-                r"\b(\d+(?:\.\d+)?)\s*(GB|MB|KB|TB|GHz|MHz|kHz|Hz|ms|km|cm|mm|kg|mg|mph|kph)\b",
-            )
-            .unwrap()
-        });
-        s = re
+        s = UNIT_RE
             .replace_all(&s, |caps: &regex::Captures| {
                 let num = &caps[1];
                 let plural = num != "1";
@@ -290,25 +258,13 @@ pub fn normalize_text(text: &str, opts: &NormalizationOptions) -> String {
             .into_owned();
     }
 
-    // Numeric ranges (10-20 -> 10 to 20)
-    {
-        static RANGE_RE: OnceLock<Regex> = OnceLock::new();
-        let re = RANGE_RE.get_or_init(|| Regex::new(r"\b(\d+)-(\d+)\b").unwrap());
-        s = re.replace_all(&s, "$1 to $2").into_owned();
-    }
-
-    // Double hyphens -> em dash
-    {
-        static DASH_RE: OnceLock<Regex> = OnceLock::new();
-        let re = DASH_RE.get_or_init(|| Regex::new(r"\s?-{2,}\s?").unwrap());
-        s = re.replace_all(&s, " — ").into_owned();
-    }
+    // Numeric ranges (10-20 -> 10 to 20) & double hyphens -> em dash
+    s = RANGE_RE.replace_all(&s, "$1 to $2").into_owned();
+    s = DASH_RE.replace_all(&s, " — ").into_owned();
 
     // Long ALL-CAPS words (>= 6 letters, not Roman numerals) -> lowercase so they are spoken as words
     if opts.caps_normalization {
-        static CAPS_RE: OnceLock<Regex> = OnceLock::new();
-        let re = CAPS_RE.get_or_init(|| Regex::new(r"\b([A-Z]{6,})\b").unwrap());
-        s = re
+        s = CAPS_RE
             .replace_all(&s, |caps: &regex::Captures| {
                 let w = &caps[1];
                 if is_roman_numeral(w) {
@@ -328,13 +284,7 @@ pub fn normalize_text(text: &str, opts: &NormalizationOptions) -> String {
             .replace('%', " percent ");
     }
 
-    // Collapse multiple spaces
-    static WS_RE: OnceLock<Regex> = OnceLock::new();
-    WS_RE
-        .get_or_init(|| Regex::new(r"[ \t]{2,}").unwrap())
-        .replace_all(&s, " ")
-        .trim()
-        .to_string()
+    WS_RE.replace_all(&s, " ").trim().to_string()
 }
 
 #[cfg(test)]
@@ -352,8 +302,8 @@ mod tests {
             "Doctor Smith meets at three oh five PM with a 100 thousand dollars budget ($19.99 fee)!"
         );
         assert_eq!(
-            normalize_text("Email a@b.com or visit https://foo.bar/baz", &opts),
-            "Email a at b dot com or visit https foo dot bar slash baz"
+            normalize_text("Email a@b.com or visit https://foo.bar/baz.", &opts),
+            "Email a at b dot com or visit https foo dot bar slash baz."
         );
     }
 }

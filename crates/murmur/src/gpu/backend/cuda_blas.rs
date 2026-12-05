@@ -3,7 +3,7 @@
 //! Computes row-major `C[M, N] = A[M, K] @ B[N, K]^T` by passing column-major
 //! `C^T[N, M] = B^T[N, K]^T @ A^T[K, M]` (`transa = T, transb = N`) to cuBLAS.
 
-use crate::gpu::{self, DeviceView, DeviceViewMut, Stream, bf16, check_len, dev_addr};
+use crate::gpu::{DeviceView, DeviceViewMut, Stream, bf16, check_len, dev_addr};
 use anyhow::{Result, anyhow};
 use cudarc::cublas::{result as blas_r, sys as blas};
 use std::ffi::c_void;
@@ -25,14 +25,14 @@ impl Drop for BlasContext {
 
 impl BlasContext {
     pub fn new(_stream: &Stream) -> Result<Self> {
-        gpu::context()?;
+        super::cuda::bind_context()?;
         let handle = blas_r::create_handle().map_err(|e| anyhow!("cublasCreate: {e}"))?;
         // `CUBLAS_COMPUTE_32F` in `gemm_ex` uses exact IEEE FP32 (no implicit TF32).
         Ok(Self { handle })
     }
 
     fn bind_stream(&self, stream: &Stream) -> Result<()> {
-        gpu::context()?;
+        super::cuda::bind_context()?;
         unsafe {
             blas_r::set_stream(self.handle, stream.cu_stream() as blas::cudaStream_t)
                 .map_err(|e| anyhow!("cublasSetStream: {e}"))

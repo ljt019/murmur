@@ -10,16 +10,15 @@ mod verify;
 mod voices;
 mod weights;
 
-use crate::audio::{AudioFormat, encode_full, f32_to_i16};
-use crate::config::resolve_model_dir;
+use crate::audio::{AudioFormat, encode_full, f32_to_i16, trim_silence_and_adjust_timestamps};
+use crate::config::{find_existing_model_dir, resolve_model_dir};
 use crate::engine::KokoroEngine;
 use crate::g2p::{NormalizationOptions, chunk_english_text, join_timestamps};
-use crate::server::{AppState, ServerMetrics};
-use crate::voices::VoiceManager;
+use crate::server::AppState;
+use crate::voices::{VoiceManager, is_british};
 use crate::weights::QuantMode;
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use parking_lot::Mutex;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tracing_subscriber::EnvFilter;
@@ -104,16 +103,21 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+
+    if let Commands::Voices = cli.command {
+        let vm = VoiceManager::with_optional_model_dir(find_existing_model_dir(
+            cli.model_dir.as_deref(),
+        ));
+        for v in vm.list_voices() {
+            println!("{v}");
+        }
+        return Ok(());
+    }
+
     let model_dir = resolve_model_dir(cli.model_dir.as_deref())?;
 
     match cli.command {
-        Commands::Voices => {
-            let vm = VoiceManager::new(model_dir);
-            for v in vm.list_voices() {
-                println!("{v}");
-            }
-            Ok(())
-        }
+        Commands::Voices => unreachable!(),
         Commands::Verify { oracle } => {
             let mut engine = KokoroEngine::load(&model_dir, cli.device, cli.quant)?;
             let voices = VoiceManager::new(model_dir);
@@ -151,9 +155,10 @@ async fn main() -> Result<()> {
                 let res = engine.forward_phonemes(&text, ref_s, speed, deterministic, false)?;
                 all_pcm.extend_from_slice(&f32_to_i16(&res.audio, 1.0));
             } else {
-                let british = VoiceManager::default_lang_code(&resolved) == 'b';
+                let british = is_british(None, &resolved);
                 let chunks = chunk_english_text(&text, british, &NormalizationOptions::default());
-                for mut chunk in chunks {
+                let total = chunks.len();
+                for (idx, chunk) in chunks.into_iter().enumerate() {
                     let ref_s = pack.style_for_len(chunk.phonemes.chars().count());
                     let res = engine.forward_phonemes(
                         &chunk.phonemes,
@@ -162,14 +167,21 @@ async fn main() -> Result<()> {
                         deterministic,
                         false,
                     )?;
-                    let mut ts = join_timestamps(&mut chunk.tokens, &res.pred_dur);
-                    for w in &mut ts {
-                        w.start_time += offset_s;
-                        w.end_time += offset_s;
-                    }
+                    let mut ts = join_timestamps(&chunk.tokens, &res.pred_dur);
                     let pcm = f32_to_i16(&res.audio, 1.0);
-                    offset_s += pcm.len() as f64 / config::SAMPLE_RATE as f64;
-                    all_pcm.extend_from_slice(&pcm);
+                    let trimmed = trim_silence_and_adjust_timestamps(
+                        &pcm,
+                        &chunk.graphemes,
+                        speed,
+                        idx + 1 == total,
+                        Some(&mut ts),
+                    );
+                    for w in &mut ts {
+                        w.start_time = ((w.start_time + offset_s) * 1000.0).round() / 1000.0;
+                        w.end_time = ((w.end_time + offset_s) * 1000.0).round() / 1000.0;
+                    }
+                    offset_s += trimmed.len() as f64 / config::SAMPLE_RATE as f64;
+                    all_pcm.extend_from_slice(&trimmed);
                     all_ts.extend(ts);
                 }
             }
@@ -194,16 +206,11 @@ async fn main() -> Result<()> {
             default_voice,
         } => {
             // Warm up embedded English G2P lexicon and neural OOV model before binding HTTP port
-            g2p::warmup(default_voice.starts_with('b'));
+            g2p::warmup(is_british(None, &default_voice));
             let engine = KokoroEngine::load(&model_dir, cli.device, cli.quant)?;
             let voices = VoiceManager::new(model_dir);
             let _ = voices.get(&default_voice)?;
-            let state = Arc::new(AppState {
-                engine: Mutex::new(engine),
-                voices,
-                default_voice,
-                metrics: ServerMetrics::default(),
-            });
+            let state = Arc::new(AppState::new(engine, voices, default_voice));
             server::serve(state, &host, port).await
         }
     }

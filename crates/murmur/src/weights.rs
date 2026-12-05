@@ -47,26 +47,6 @@ pub enum MatrixWeight {
     },
 }
 
-impl MatrixWeight {
-    pub fn vram_bytes(&self) -> usize {
-        match self {
-            MatrixWeight::Fp32 { w, .. } => w.num_bytes(),
-            MatrixWeight::Bf16 { w, .. } => w.num_bytes(),
-            MatrixWeight::Int8 { q, scales, .. } => q.num_bytes() + scales.num_bytes(),
-        }
-    }
-
-    #[allow(dead_code)]
-    pub fn k_pad(&self) -> usize {
-        match self {
-            MatrixWeight::Fp32 { in_features, .. } | MatrixWeight::Bf16 { in_features, .. } => {
-                *in_features
-            }
-            MatrixWeight::Int8 { k_pad, .. } => *k_pad,
-        }
-    }
-}
-
 pub struct LinearLayer {
     pub weight: MatrixWeight,
     pub bias: Option<DeviceBuf<f32>>,
@@ -197,7 +177,6 @@ pub struct DecoderWeights {
     pub generator: GeneratorWeights,
 }
 
-#[allow(dead_code)]
 pub struct KokoroWeights {
     pub quant: QuantMode,
     pub bert: AlbertWeights,
@@ -205,7 +184,6 @@ pub struct KokoroWeights {
     pub text_encoder: TextEncoderWeights,
     pub predictor: PredictorWeights,
     pub decoder: DecoderWeights,
-    pub vram_bytes: usize,
 }
 
 fn get_t<'a>(map: &'a HashMap<String, PtTensor>, key: &str) -> Result<&'a PtTensor> {
@@ -252,7 +230,12 @@ fn upload_matrix(
     in_features: usize,
     quant: QuantMode,
 ) -> Result<MatrixWeight> {
-    assert_eq!(data.len(), out_features * in_features);
+    if data.len() != out_features * in_features {
+        bail!(
+            "matrix weight size mismatch: got {} elements, expected {out_features}x{in_features}",
+            data.len()
+        );
+    }
     match quant {
         QuantMode::Fp32 => Ok(MatrixWeight::Fp32 {
             w: gpu::upload(stream, data)?,
@@ -624,6 +607,7 @@ impl KokoroWeights {
     pub fn load(stream: &Stream, model_dir: &Path, quant: QuantMode) -> Result<Self> {
         let pth = model_dir.join("kokoro-v1_0.pth");
         let t0 = std::time::Instant::now();
+        let free_before = gpu::mem_info().map(|(free, _)| free).unwrap_or(0);
         let map = load_kokoro_checkpoint(&pth)
             .with_context(|| format!("loading checkpoint {}", pth.display()))?;
 
@@ -883,8 +867,8 @@ impl KokoroWeights {
             generator,
         };
 
-        // Compute approximate weight VRAM footprint
-        let vram_bytes = estimate_vram(&bert, &bert_encoder, &text_encoder, &predictor, &decoder);
+        let vram_bytes =
+            free_before.saturating_sub(gpu::mem_info().map(|(free, _)| free).unwrap_or(0));
         info!(
             "Loaded Kokoro-82M ({}) into {:.1} MiB VRAM in {:.2}s",
             quant.name(),
@@ -899,88 +883,6 @@ impl KokoroWeights {
             text_encoder,
             predictor,
             decoder,
-            vram_bytes,
         })
     }
-}
-
-fn adain_resblk_bytes(b: &AdainResBlk1dWeights) -> usize {
-    b.conv1.weight.vram_bytes()
-        + b.conv2.weight.vram_bytes()
-        + b.norm1.weight.num_bytes()
-        + b.norm2.weight.num_bytes()
-        + b.conv1x1.as_ref().map_or(0, |c| c.weight.vram_bytes())
-        + b.pool.as_ref().map_or(0, |(w, _)| w.num_bytes())
-}
-
-fn adain_resblock1_bytes(b: &AdaInResBlock1Weights) -> usize {
-    let mut sum = 0;
-    for i in 0..3 {
-        sum += b.convs1[i].weight.vram_bytes()
-            + b.convs2[i].weight.vram_bytes()
-            + b.adain1[i].weight.num_bytes()
-            + b.adain2[i].weight.num_bytes();
-    }
-    sum
-}
-
-fn bilstm_bytes(l: &BiLstmLayer) -> usize {
-    l.w_ih_fwd.num_bytes()
-        + l.w_ih_bwd.num_bytes()
-        + l.w_hh_fwd.num_bytes()
-        + l.w_hh_bwd.num_bytes()
-}
-
-fn estimate_vram(
-    bert: &AlbertWeights,
-    bert_enc: &LinearLayer,
-    te: &TextEncoderWeights,
-    pred: &PredictorWeights,
-    dec: &DecoderWeights,
-) -> usize {
-    let mut s = bert.word_emb.num_bytes()
-        + bert.pos_emb.num_bytes()
-        + bert.map_in.weight.vram_bytes()
-        + bert.q_proj.weight.vram_bytes()
-        + bert.k_proj.weight.vram_bytes()
-        + bert.v_proj.weight.vram_bytes()
-        + bert.o_proj.weight.vram_bytes()
-        + bert.ffn.weight.vram_bytes()
-        + bert.ffn_out.weight.vram_bytes()
-        + bert_enc.weight.vram_bytes()
-        + te.embedding.num_bytes()
-        + bilstm_bytes(&te.lstm);
-    for c in &te.cnn_conv {
-        s += c.weight.vram_bytes();
-    }
-    for l in &pred.dur_lstms {
-        s += bilstm_bytes(l);
-    }
-    s += bilstm_bytes(&pred.lstm)
-        + bilstm_bytes(&pred.shared)
-        + pred.duration_proj.weight.vram_bytes();
-    for b in &pred.f0_blocks {
-        s += adain_resblk_bytes(b);
-    }
-    for b in &pred.n_blocks {
-        s += adain_resblk_bytes(b);
-    }
-    s += adain_resblk_bytes(&dec.encode);
-    for b in &dec.decode {
-        s += adain_resblk_bytes(b);
-    }
-    for u in &dec.generator.ups {
-        s += u.weight.vram_bytes();
-    }
-    for nc in &dec.generator.noise_convs {
-        s += nc.weight.vram_bytes();
-    }
-    for nr in &dec.generator.noise_res {
-        s += adain_resblock1_bytes(nr);
-    }
-    for rb in &dec.generator.resblocks {
-        s += adain_resblock1_bytes(rb);
-    }
-    s += dec.generator.conv_post_w.num_bytes();
-    s
 }

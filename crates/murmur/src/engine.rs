@@ -14,9 +14,11 @@ use crate::weights::{
 };
 use anyhow::{Result, bail};
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, Ordering};
 
 const RSQRT2: f32 = std::f32::consts::FRAC_1_SQRT_2;
+/// Safety cap on predicted duration frames (`32768 * 600` samples ≈ 819s mono audio at 24 kHz)
+/// to prevent pathological inputs from exhausting GPU VRAM.
+const MAX_FRAMES: usize = 32_768;
 
 #[derive(Debug, Clone)]
 pub struct StageTrace {
@@ -174,7 +176,7 @@ fn run_matrix_gemm(
     act: i32,
     slope: f32,
 ) -> Result<()> {
-    match weight {
+    let out_features = match weight {
         MatrixWeight::Fp32 {
             w,
             out_features,
@@ -189,20 +191,7 @@ fn run_matrix_gemm(
                 *out_features,
                 *in_features,
             )?;
-            if bias.is_some() || act != 0 {
-                ops::add_bias_act(
-                    stream,
-                    out.slice_mut(..),
-                    bias,
-                    m,
-                    *out_features,
-                    act,
-                    slope,
-                )?;
-            }
-            if let Some(r) = res {
-                ops::add_scaled_inplace(stream, out.slice_mut(..), r, m * *out_features, 1.0)?;
-            }
+            *out_features
         }
         MatrixWeight::Bf16 {
             w,
@@ -225,20 +214,7 @@ fn run_matrix_gemm(
                 *out_features,
                 *in_features,
             )?;
-            if bias.is_some() || act != 0 {
-                ops::add_bias_act(
-                    stream,
-                    out.slice_mut(..),
-                    bias,
-                    m,
-                    *out_features,
-                    act,
-                    slope,
-                )?;
-            }
-            if let Some(r) = res {
-                ops::add_scaled_inplace(stream, out.slice_mut(..), r, m * *out_features, 1.0)?;
-            }
+            *out_features
         }
         MatrixWeight::Int8 {
             q,
@@ -247,6 +223,9 @@ fn run_matrix_gemm(
             in_features,
             k_pad,
         } => {
+            if res.is_some() && act != 0 {
+                bail!("INT8 fused GEMM does not support both residual add and post-activation");
+            }
             gpu::grow(stream, &mut gs.im2col_i8, m * *k_pad)?;
             gpu::grow(stream, &mut gs.row_scales, m)?;
             ops::quantize_rows_i8(
@@ -282,7 +261,14 @@ fn run_matrix_gemm(
                     slope,
                 )?;
             }
+            return Ok(());
         }
+    };
+    if bias.is_some() || act != 0 {
+        ops::add_bias_act(stream, out.slice_mut(..), bias, m, out_features, act, slope)?;
+    }
+    if let Some(r) = res {
+        ops::add_scaled_inplace(stream, out.slice_mut(..), r, m * out_features, 1.0)?;
     }
     Ok(())
 }
@@ -1036,12 +1022,17 @@ pub struct KokoroEngine {
     stream: Stream,
     blas: BlasContext,
     scratch: Scratch,
-    seed_counter: AtomicU32,
+    seed_counter: u32,
 }
 
 impl KokoroEngine {
     pub fn load(model_dir: &Path, device_id: i32, quant: QuantMode) -> Result<Self> {
         let gpu_info = gpu::init_device(device_id)?;
+        tracing::info!(
+            "Initialized GPU {} ({} SMs)",
+            gpu_info.arch,
+            gpu_info.sm_count
+        );
         gpu::launch::preload_module()?;
         let stream = gpu::new_stream()?;
         let blas = BlasContext::new(&stream)?;
@@ -1055,17 +1046,12 @@ impl KokoroEngine {
             stream,
             blas,
             scratch,
-            seed_counter: AtomicU32::new(1),
+            seed_counter: 1,
         })
     }
 
     pub fn quant_mode(&self) -> QuantMode {
         self.weights.quant
-    }
-
-    #[allow(dead_code)]
-    pub fn stream(&self) -> &Stream {
-        &self.stream
     }
 
     /// Synthesizes 24 kHz mono audio from an IPA phoneme string (`1..=510` chars) and a
@@ -1081,8 +1067,8 @@ impl KokoroEngine {
         if ref_s.len() != 256 {
             bail!("ref_s must have length 256, got {}", ref_s.len());
         }
-        if speed <= 0.0 || !speed.is_finite() {
-            bail!("invalid speed {speed}");
+        if !speed.is_finite() || !(0.25..=4.0).contains(&speed) {
+            bail!("invalid speed {speed} (must be within [0.25, 4.0])");
         }
         let ids = self.config.encode_phonemes(phonemes)?;
         let seq_len = ids.len();
@@ -1371,6 +1357,9 @@ impl KokoroEngine {
                 pred_dur,
                 trace: None,
             });
+        }
+        if frames > MAX_FRAMES {
+            bail!("predicted duration ({frames} frames) exceeds safety cap ({MAX_FRAMES})");
         }
 
         // Ensure frame-dependent buffers are large enough
@@ -1729,7 +1718,8 @@ impl KokoroEngine {
         let seed = if deterministic {
             42
         } else {
-            let v = self.seed_counter.fetch_add(1, Ordering::Relaxed);
+            let v = self.seed_counter;
+            self.seed_counter = v.wrapping_add(1);
             if v == 0 { 1 } else { v as i32 }
         };
         ops::sinegen_and_stft(

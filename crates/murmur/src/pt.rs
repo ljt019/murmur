@@ -20,47 +20,25 @@ pub struct PtTensor {
     pub data: Vec<f32>,
 }
 
+fn decode_le<const N: usize>(bytes: &[u8], f: impl Fn([u8; N]) -> f32) -> Vec<f32> {
+    bytes.as_chunks::<N>().0.iter().map(|&c| f(c)).collect()
+}
+
+fn f32_from_le_bytes(bytes: &[u8]) -> Vec<f32> {
+    decode_le::<4>(bytes, f32::from_le_bytes)
+}
+
 fn tensor_to_f32(t: &Tensor) -> Result<PtTensor> {
     let bytes = t
         .read()
         .with_context(|| format!("reading tensor {:?} ({:?})", t.name, t.dtype()))?;
-    let data: Vec<f32> = match t.dtype() {
-        DType::F32 => bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&c| f32::from_le_bytes(c))
-            .collect(),
-        DType::F16 => bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&c| f16::from_le_bytes(c).to_f32())
-            .collect(),
-        DType::BF16 => bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|&c| bf16::from_le_bytes(c).to_f32())
-            .collect(),
-        DType::F64 => bytes
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .map(|&c| f64::from_le_bytes(c) as f32)
-            .collect(),
-        DType::I64 => bytes
-            .as_chunks::<8>()
-            .0
-            .iter()
-            .map(|&c| i64::from_le_bytes(c) as f32)
-            .collect(),
-        DType::I32 => bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .map(|&c| i32::from_le_bytes(c) as f32)
-            .collect(),
+    let data = match t.dtype() {
+        DType::F32 => f32_from_le_bytes(&bytes),
+        DType::F16 => decode_le::<2>(&bytes, |c| f16::from_le_bytes(c).to_f32()),
+        DType::BF16 => decode_le::<2>(&bytes, |c| bf16::from_le_bytes(c).to_f32()),
+        DType::F64 => decode_le::<8>(&bytes, |c| f64::from_le_bytes(c) as f32),
+        DType::I64 => decode_le::<8>(&bytes, |c| i64::from_le_bytes(c) as f32),
+        DType::I32 => decode_le::<4>(&bytes, |c| i32::from_le_bytes(c) as f32),
         other => bail!("unsupported dtype {other:?} for tensor {:?}", t.name),
     };
     Ok(PtTensor {
@@ -118,12 +96,7 @@ pub fn load_single_tensor(path: &Path) -> Result<PtTensor> {
             path.display()
         );
     }
-    let data: Vec<f32> = raw
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|&c| f32::from_le_bytes(c))
-        .collect();
+    let data = f32_from_le_bytes(&raw);
     let shape = if data.len() == 510 * 256 {
         vec![510, 1, 256]
     } else {

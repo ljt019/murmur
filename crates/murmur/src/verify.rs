@@ -16,10 +16,6 @@ use std::path::Path;
 struct StageSummary {
     shape: Vec<usize>,
     l2: f64,
-    #[allow(dead_code)]
-    mean: f64,
-    #[allow(dead_code)]
-    std: f64,
     head: Vec<f32>,
 }
 
@@ -50,8 +46,6 @@ struct OracleCase {
 
 #[derive(Deserialize)]
 struct OracleFile {
-    #[allow(dead_code)]
-    model: String,
     cases: Vec<OracleCase>,
 }
 
@@ -140,12 +134,12 @@ pub fn run_verify(
 
     // 2. End-to-end pure-Rust G2P + timestamp alignment check
     let text = "Hello world! Kokoro runs at twenty four kilohertz for $0.00 in pure Rust.";
-    let mut chunks = chunk_english_text(text, false, &NormalizationOptions::default());
+    let chunks = chunk_english_text(text, false, &NormalizationOptions::default());
     assert!(!chunks.is_empty());
-    let c0 = &mut chunks[0];
+    let c0 = &chunks[0];
     let s0 = pack.style_for_len(c0.phonemes.chars().count());
     let out0 = engine.forward_phonemes(&c0.phonemes, s0, 1.0, true, false)?;
-    let ts = join_timestamps(&mut c0.tokens, &out0.pred_dur);
+    let ts = join_timestamps(&c0.tokens, &out0.pred_dur);
     let audio_dur = out0.audio.len() as f64 / 24000.0;
     if ts.is_empty() {
         bail!("G2P produced zero word timestamps");
