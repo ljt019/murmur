@@ -3,9 +3,56 @@
 //! All 2D activation tensors use `[T, C]` (time-major, channel-contiguous) `f32` layout.
 
 use crate::common::{
-    INT8_MAX_F, RSQRT2, bid_x, bid_y, block_max, block_sum, clamp_sym, f2i_rn, fmaxf, gelu_new,
-    leaky_relu, ntid, rsqrtf, sigmoid, sync, tid, to_bf,
+    bid_x, bid_y, block_sum, chan_idx, f2i_rn, gelu_new, leaky_relu, ntid, rsqrtf, sigmoid, sqrtf,
+    sync, tid, welford_merge,
 };
+
+#[inline(always)]
+unsafe fn load_x_res(
+    x: *const f32,
+    x_bias: *const f32,
+    residual: *const f32,
+    base: usize,
+    c: usize,
+) -> f32 {
+    let mut v = unsafe { *x.add(base + c) };
+    if !x_bias.is_null() {
+        v += unsafe { *x_bias.add(c) };
+    }
+    if !residual.is_null() {
+        v += unsafe { *residual.add(base + c) };
+    }
+    v
+}
+
+#[inline(always)]
+unsafe fn row_mean_inv_std(
+    x: *const f32,
+    x_bias: *const f32,
+    residual: *const f32,
+    base: usize,
+    c_dim: i32,
+    eps: f32,
+    smem: *mut f32,
+) -> (f32, f32) {
+    let mut sum = 0.0f32;
+    let mut c = tid();
+    while c < c_dim {
+        sum += unsafe { load_x_res(x, x_bias, residual, base, c as usize) };
+        c += ntid();
+    }
+    let mean = unsafe { block_sum(sum, smem) } / (c_dim as f32);
+
+    let mut var_sum = 0.0f32;
+    c = tid();
+    while c < c_dim {
+        let d = unsafe { load_x_res(x, x_bias, residual, base, c as usize) } - mean;
+        var_sum += d * d;
+        c += ntid();
+    }
+    let inv = rsqrtf(unsafe { block_sum(var_sum, smem) } / (c_dim as f32) + eps);
+    (mean, inv)
+}
 
 // ALBERT embedding lookup + position + token_type(0) + LayerNorm(128, eps=1e-12).
 // Grid: `(L,)`, Block: `(128,)`.
@@ -39,28 +86,7 @@ gpu_kernel! {
     }
 }
 
-// Embedding table lookup: `out[t, c] = emb[ids[t], c]`.
-// Grid: `(L,)`, Block: `(256,)`.
-gpu_kernel! {
-    launch_bounds(256);
-    pub unsafe fn embed_lookup_f32(
-        ids: *const i32,
-        emb: *const f32,
-        out: *mut f32,
-        dim: i32,
-    ) {
-        let t = bid_x() as usize;
-        let id = unsafe { *ids.add(t) } as usize;
-        let mut c = tid();
-        while c < dim {
-            let v = unsafe { *emb.add(id * dim as usize + c as usize) };
-            unsafe { *out.add(t * dim as usize + c as usize) = v };
-            c += ntid();
-        }
-    }
-}
-
-// Per-row LayerNorm over `C` (`[T, C]`), with optional `residual` add before norm, optional
+// Per-row LayerNorm over `C` (`[T, C]`), with optional `x_bias` and `residual` add before norm,
 // affine `(gamma, beta)`, and optional `LeakyReLU(slope)` when `slope > 0.0`.
 // `out` may alias `x` or `residual`.
 // Grid: `(T,)`, Block: `(256,)`.
@@ -68,6 +94,7 @@ gpu_kernel! {
     launch_bounds(256);
     pub unsafe fn layernorm_f32(
         x: *const f32,
+        x_bias: *const f32,
         residual: *const f32,
         gamma: *const f32,
         beta: *const f32,
@@ -79,44 +106,13 @@ gpu_kernel! {
         shared_mem!(layernorm_f32; smem: [f32; 32]);
         let t = bid_x() as usize;
         let base = t * c_dim as usize;
-        let has_res = !residual.is_null();
-        let has_aff = !gamma.is_null();
+        let (mean, inv) = unsafe { row_mean_inv_std(x, x_bias, residual, base, c_dim, eps, smem) };
 
-        let mut sum = 0.0f32;
         let mut c = tid();
         while c < c_dim {
-            let mut v = unsafe { *x.add(base + c as usize) };
-            if has_res {
-                v += unsafe { *residual.add(base + c as usize) };
-            }
-            sum += v;
-            c += ntid();
-        }
-        let mean = unsafe { block_sum(sum, smem) } / (c_dim as f32);
-
-        let mut var_sum = 0.0f32;
-        c = tid();
-        while c < c_dim {
-            let mut v = unsafe { *x.add(base + c as usize) };
-            if has_res {
-                v += unsafe { *residual.add(base + c as usize) };
-            }
-            let d = v - mean;
-            var_sum += d * d;
-            c += ntid();
-        }
-        let inv = rsqrtf(unsafe { block_sum(var_sum, smem) } / (c_dim as f32) + eps);
-
-        c = tid();
-        while c < c_dim {
-            let mut v = unsafe { *x.add(base + c as usize) };
-            if has_res {
-                v += unsafe { *residual.add(base + c as usize) };
-            }
-            let mut y = (v - mean) * inv;
-            if has_aff {
-                y = y * unsafe { *gamma.add(c as usize) } + unsafe { *beta.add(c as usize) };
-            }
+            let v = unsafe { load_x_res(x, x_bias, residual, base, c as usize) };
+            let mut y = (v - mean) * inv * unsafe { *gamma.add(c as usize) }
+                + unsafe { *beta.add(c as usize) };
             if lrelu_slope > 0.0 {
                 y = leaky_relu(y, lrelu_slope);
             }
@@ -127,13 +123,14 @@ gpu_kernel! {
 }
 
 // Fused `AdaLayerNorm(512, eps=1e-5)` + concat `style[128]` -> `[T, 640]` (for `DurationEncoder`).
-// `gamma_beta` is `[1024]` (first 512 = gamma, next 512 = beta).
+// `gamma_beta` + optional `gb_bias` is `[1024]` (first 512 = gamma, next 512 = beta).
 // Grid: `(T,)`, Block: `(256,)`.
 gpu_kernel! {
     launch_bounds(256);
     pub unsafe fn ada_layernorm_concat_style(
         x: *const f32,
         gamma_beta: *const f32,
+        gb_bias: *const f32,
         style: *const f32,
         out: *mut f32,
         c_dim: i32,
@@ -144,29 +141,20 @@ gpu_kernel! {
         let t = bid_x() as usize;
         let in_base = t * c_dim as usize;
         let out_base = t * (c_dim + s_dim) as usize;
+        let (mean, inv) = unsafe {
+            row_mean_inv_std(x, core::ptr::null(), core::ptr::null(), in_base, c_dim, eps, smem)
+        };
+        let has_gb_b = !gb_bias.is_null();
 
-        let mut sum = 0.0f32;
         let mut c = tid();
         while c < c_dim {
-            sum += unsafe { *x.add(in_base + c as usize) };
-            c += ntid();
-        }
-        let mean = unsafe { block_sum(sum, smem) } / (c_dim as f32);
-
-        let mut var_sum = 0.0f32;
-        c = tid();
-        while c < c_dim {
-            let d = unsafe { *x.add(in_base + c as usize) } - mean;
-            var_sum += d * d;
-            c += ntid();
-        }
-        let inv = rsqrtf(unsafe { block_sum(var_sum, smem) } / (c_dim as f32) + eps);
-
-        c = tid();
-        while c < c_dim {
             let xn = (unsafe { *x.add(in_base + c as usize) } - mean) * inv;
-            let g = unsafe { *gamma_beta.add(c as usize) };
-            let b = unsafe { *gamma_beta.add(c_dim as usize + c as usize) };
+            let mut g = unsafe { *gamma_beta.add(c as usize) };
+            let mut b = unsafe { *gamma_beta.add(c_dim as usize + c as usize) };
+            if has_gb_b {
+                g += unsafe { *gb_bias.add(c as usize) };
+                b += unsafe { *gb_bias.add(c_dim as usize + c as usize) };
+            }
             unsafe { *out.add(out_base + c as usize) = (1.0 + g) * xn + b };
             c += ntid();
         }
@@ -223,11 +211,7 @@ gpu_kernel! {
         if idx >= n_total {
             return;
         }
-        let c = if (c_dim & (c_dim - 1)) == 0 {
-            (idx & (c_dim - 1)) as usize
-        } else {
-            (idx % c_dim) as usize
-        };
+        let c = chan_idx(idx, c_dim);
         let mut v = unsafe { *x.add(idx as usize) };
         if !bias.is_null() {
             v += unsafe { *bias.add(c) };
@@ -267,20 +251,20 @@ gpu_kernel! {
     }
 }
 
-// Alignment gather: `dst[f, c] = src[frame_to_tok[f], c]`.
-// Grid: `(F,)`, Block: `(256,)`.
+// Row gather: `dst[r, c] = src[idx[r], c]` (used for embedding lookup & alignment repeat).
+// Grid: `(rows,)`, Block: `(256,)`.
 gpu_kernel! {
     launch_bounds(256);
-    pub unsafe fn align_repeat_f32(
+    pub unsafe fn gather_rows_f32(
         src: *const f32,
-        frame_to_tok: *const i32,
+        idx: *const i32,
         dst: *mut f32,
         c_dim: i32,
     ) {
-        let f = bid_x() as usize;
-        let tok = unsafe { *frame_to_tok.add(f) } as usize;
-        let s_base = tok * c_dim as usize;
-        let d_base = f * c_dim as usize;
+        let r = bid_x() as usize;
+        let row = unsafe { *idx.add(r) } as usize;
+        let s_base = row * c_dim as usize;
+        let d_base = r * c_dim as usize;
         let mut c = tid();
         while c < c_dim {
             unsafe { *dst.add(d_base + c as usize) = *src.add(s_base + c as usize) };
@@ -303,12 +287,10 @@ gpu_kernel! {
         c_dim: i32,
     ) {
         // 8 warps x 32 lanes x 3 floats (count, mean, m2)
-        shared_mem!(
-            adain_stats_partials;
-            s_cnt: [f32; 256],
-            s_mean: [f32; 256],
-            s_m2: [f32; 256]
-        );
+        shared_mem!(adain_stats_partials; smem: [f32; 768]);
+        let s_cnt = smem;
+        let s_mean = unsafe { smem.add(256) };
+        let s_m2 = unsafe { smem.add(512) };
         let lane = tid() & 31;
         let wid = tid() >> 5; // 0..8
         let c = bid_x() * 32 + lane;
@@ -349,20 +331,9 @@ gpu_kernel! {
             let mut w = 1;
             while w < 8 {
                 let idx = (w * 32 + lane) as usize;
-                let c_b = unsafe { *s_cnt.add(idx) };
-                if c_b > 0.0 {
-                    let m_b = unsafe { *s_mean.add(idx) };
-                    let m2_b = unsafe { *s_m2.add(idx) };
-                    let new_cnt = tot_cnt + c_b;
-                    let delta = m_b - tot_mean;
-                    tot_mean = if tot_cnt == 0.0 {
-                        m_b
-                    } else {
-                        tot_mean + delta * (c_b / new_cnt)
-                    };
-                    tot_m2 = tot_m2 + m2_b + delta * delta * (tot_cnt * c_b / new_cnt);
-                    tot_cnt = new_cnt;
-                }
+                let (c_b, m_b, m2_b) =
+                    unsafe { (*s_cnt.add(idx), *s_mean.add(idx), *s_m2.add(idx)) };
+                welford_merge(&mut tot_cnt, &mut tot_mean, &mut tot_m2, c_b, m_b, m2_b);
                 w += 1;
             }
             let out_idx = ((tb as usize) * (c_dim as usize) + (c as usize)) * 3;
@@ -397,32 +368,21 @@ gpu_kernel! {
         let mut tb = 0;
         while tb < num_t_blocks {
             let idx = ((tb as usize) * (c_dim as usize) + (c as usize)) * 3;
-            let c_b = unsafe { *partials.add(idx) };
-            if c_b > 0.0 {
-                let m_b = unsafe { *partials.add(idx + 1) };
-                let m2_b = unsafe { *partials.add(idx + 2) };
-                let new_cnt = tot_cnt + c_b;
-                let delta = m_b - tot_mean;
-                tot_mean = if tot_cnt == 0.0 {
-                    m_b
-                } else {
-                    tot_mean + delta * (c_b / new_cnt)
-                };
-                tot_m2 = tot_m2 + m2_b + delta * delta * (tot_cnt * c_b / new_cnt);
-                tot_cnt = new_cnt;
-            }
+            let (c_b, m_b, m2_b) =
+                unsafe { (*partials.add(idx), *partials.add(idx + 1), *partials.add(idx + 2)) };
+            welford_merge(&mut tot_cnt, &mut tot_mean, &mut tot_m2, c_b, m_b, m2_b);
             tb += 1;
         }
         let var = if tot_cnt > 0.0 { tot_m2 / tot_cnt } else { 0.0 };
         unsafe {
             *out_mean.add(c as usize) = tot_mean;
-            *out_inv_std.add(c as usize) = 1.0 / crate::common::sqrtf(var + eps);
+            *out_inv_std.add(c as usize) = 1.0 / sqrtf(var + eps);
         }
     }
 }
 
-// Pass 2: Fused `AdaIN1d` + activation (`act=0`: none, `act=1`: LeakyReLU(0.2), `act=2`: Snake1D(alpha)).
-// `gamma_beta` is `[2 * C]` (gamma = `0..C`, beta = `C..2C`).
+// Pass 2: Fused `AdaIN1d` + activation (Snake1D when `alpha` is non-null, else LeakyReLU(0.2)).
+// `gamma_beta` + optional `gb_bias` is `[2 * C]` (gamma = `0..C`, beta = `C..2C`).
 // Grid: `((T * C).div_ceil(256),)`, Block: `(256,)`.
 gpu_kernel! {
     launch_bounds(256);
@@ -431,31 +391,30 @@ gpu_kernel! {
         mean: *const f32,
         inv_std: *const f32,
         gamma_beta: *const f32,
+        gb_bias: *const f32,
         alpha: *const f32,
         out: *mut f32,
         n_total: i32,
         c_dim: i32,
-        act: i32,
-        slope: f32,
     ) {
         let idx = bid_x() * ntid() + tid();
         if idx >= n_total {
             return;
         }
-        let c = if (c_dim & (c_dim - 1)) == 0 {
-            (idx & (c_dim - 1)) as usize
-        } else {
-            (idx % c_dim) as usize
-        };
+        let c = chan_idx(idx, c_dim);
         let v = unsafe { *x.add(idx as usize) };
         let m = unsafe { *mean.add(c) };
         let inv = unsafe { *inv_std.add(c) };
-        let g = unsafe { *gamma_beta.add(c) };
-        let b = unsafe { *gamma_beta.add(c_dim as usize + c) };
+        let mut g = unsafe { *gamma_beta.add(c) };
+        let mut b = unsafe { *gamma_beta.add(c_dim as usize + c) };
+        if !gb_bias.is_null() {
+            g += unsafe { *gb_bias.add(c) };
+            b += unsafe { *gb_bias.add(c_dim as usize + c) };
+        }
         let mut xt = (1.0 + g) * ((v - m) * inv) + b;
-        if act == 1 {
-            xt = leaky_relu(xt, slope);
-        } else if act == 2 {
+        if alpha.is_null() {
+            xt = leaky_relu(xt, 0.2);
+        } else {
             let a = unsafe { *alpha.add(c) };
             let z = a * xt;
             // Fast 2-op range reduction into [-pi, pi] before 1-cycle hardware sin.approx
@@ -486,8 +445,8 @@ gpu_kernel! {
     }
 }
 
-// `out[i] = (a[i] + b[i]) * RSQRT2` helper wrapper (`AdainResBlk1d`).
-// `out[i] = (a[i] + b[i] + c[i]) * (1/3)` for summing the 3 parallel `Generator.resblocks`.
+// `out[i] = act((a[i] + b[i] + c[i]) * (1/3))` for summing the 3 parallel `Generator.resblocks`
+// with optional fused LeakyReLU (`lrelu_slope > 0.0`).
 // Grid: `(n.div_ceil(256),)`, Block: `(256,)`.
 gpu_kernel! {
     launch_bounds(256);
@@ -497,11 +456,15 @@ gpu_kernel! {
         c: *const f32,
         out: *mut f32,
         n: i32,
+        lrelu_slope: f32,
     ) {
         let idx = bid_x() * ntid() + tid();
         if idx < n {
             let i = idx as usize;
-            let v = unsafe { (*a.add(i) + *b.add(i) + *c.add(i)) * (1.0 / 3.0) };
+            let mut v = unsafe { (*a.add(i) + *b.add(i) + *c.add(i)) * (1.0 / 3.0) };
+            if lrelu_slope > 0.0 && v < 0.0 {
+                v *= lrelu_slope;
+            }
             unsafe { *out.add(i) = v };
         }
     }
@@ -529,66 +492,8 @@ gpu_kernel! {
     }
 }
 
-// `ReflectionPad1d((1, 0))` on `[T, C] -> [T + 1, C]`: row 0 copies row 1, row `t+1` copies row `t`.
-// Grid: `(((T + 1) * C).div_ceil(256),)`, Block: `(256,)`.
-gpu_kernel! {
-    launch_bounds(256);
-    pub unsafe fn reflection_pad_left1_f32(
-        src: *const f32,
-        dst: *mut f32,
-        t_in: i32,
-        c_dim: i32,
-    ) {
-        let idx = bid_x() * ntid() + tid();
-        let total = (t_in + 1) * c_dim;
-        if idx >= total {
-            return;
-        }
-        let t_out = idx / c_dim;
-        let c = idx % c_dim;
-        let t_src = if t_out == 0 {
-            if t_in > 1 { 1 } else { 0 }
-        } else {
-            t_out - 1
-        };
-        unsafe { *dst.add(idx as usize) = *src.add((t_src * c_dim + c) as usize) };
-    }
-}
-
-// Concatenates 3 tensors along channel dim: `[T, c0] + [T, c1] + [T, c2] -> [T, c0+c1+c2]`.
-// Grid: `((T * (c0+c1+c2)).div_ceil(256),)`, Block: `(256,)`.
-gpu_kernel! {
-    launch_bounds(256);
-    pub unsafe fn concat_channels3_f32(
-        a: *const f32,
-        b: *const f32,
-        c_in: *const f32,
-        out: *mut f32,
-        t_len: i32,
-        c0: i32,
-        c1: i32,
-        c2: i32,
-    ) {
-        let c_tot = c0 + c1 + c2;
-        let idx = bid_x() * ntid() + tid();
-        if idx >= t_len * c_tot {
-            return;
-        }
-        let t = (idx / c_tot) as usize;
-        let ch = idx % c_tot;
-        let v = if ch < c0 {
-            unsafe { *a.add(t * c0 as usize + ch as usize) }
-        } else if ch < c0 + c1 {
-            unsafe { *b.add(t * c1 as usize + (ch - c0) as usize) }
-        } else {
-            unsafe { *c_in.add(t * c2 as usize + (ch - c0 - c1) as usize) }
-        };
-        unsafe { *out.add(idx as usize) = v };
-    }
-}
-
-// Concatenates 4 tensors along channel dim: `[T, c0] + [T, c1] + [T, c2] + [T, c3]`.
-// Used in `Decoder.decode`: `[x(1024), asr_res(64), F0(1), N(1)] -> [T, 1090]`.
+// Concatenates up to 4 tensors along channel dim: `[T, c0] + [T, c1] + [T, c2] + [T, c3]`.
+// Passing `c3 == 0` concatenates 3 tensors (the `d_in` branch is never taken).
 // Grid: `((T * c_tot).div_ceil(256),)`, Block: `(256,)`.
 gpu_kernel! {
     launch_bounds(256);
@@ -622,71 +527,4 @@ gpu_kernel! {
         };
         unsafe { *out.add(idx as usize) = v };
     }
-}
-
-// Dynamic per-row symmetric INT8 quantization: `x: [M, K]` (f32) -> `xq: [M, K_pad]` (i8) + `sx: [M]`.
-// Columns `K..K_pad` are zero-padded.
-// Grid: `(M,)`, Block: `(256,)`.
-gpu_kernel! {
-    launch_bounds(256);
-    pub unsafe fn quantize_rows_i8_f32(
-        x: *const f32,
-        xq: *mut i8,
-        sx: *mut f32,
-        k_in: i32,
-        k_pad: i32,
-    ) {
-        shared_mem!(quantize_rows_i8_f32; smem: [f32; 32]);
-        let row = bid_x() as usize;
-        let in_base = row * k_in as usize;
-        let out_base = row * k_pad as usize;
-
-        let mut amax = 0.0f32;
-        let mut k = tid();
-        while k < k_in {
-            let v = unsafe { *x.add(in_base + k as usize) };
-            amax = fmaxf(amax, if v < 0.0 { -v } else { v });
-            k += ntid();
-        }
-        let row_max = unsafe { block_max(amax, smem) };
-        let scale = if row_max > 0.0 { row_max / INT8_MAX_F } else { 1.0 };
-        let inv_scale = if row_max > 0.0 { INT8_MAX_F / row_max } else { 0.0 };
-        if tid() == 0 {
-            unsafe { *sx.add(row) = scale };
-        }
-
-        k = tid();
-        while k < k_pad {
-            let q = if k < k_in {
-                let v = unsafe { *x.add(in_base + k as usize) };
-                f2i_rn(clamp_sym(v * inv_scale, INT8_MAX_F)) as i8
-            } else {
-                0i8
-            };
-            unsafe { *xq.add(out_base + k as usize) = q };
-            k += ntid();
-        }
-    }
-}
-
-// Casts `f32` buffer to `bf16` (`u16` bits).
-// Grid: `(n.div_ceil(256),)`, Block: `(256,)`.
-gpu_kernel! {
-    launch_bounds(256);
-    pub unsafe fn cast_f32_to_bf16(
-        src: *const f32,
-        dst: *mut u16,
-        n: i32,
-    ) {
-        let idx = bid_x() * ntid() + tid();
-        if idx < n {
-            unsafe { *dst.add(idx as usize) = to_bf(*src.add(idx as usize)) };
-        }
-    }
-}
-
-/// Keep `RSQRT2` used without warning.
-#[allow(dead_code)]
-pub fn _rsqrt2_const() -> f32 {
-    RSQRT2
 }

@@ -1,16 +1,14 @@
 //! CUDA runtime & driver adapter (built on `cudarc`, dynamically loaded at run time).
 
 use crate::gpu::GpuInfo;
-use crate::gpu::launch::Dim3;
+use crate::gpu::launch::Launch;
 use anyhow::{Result, anyhow, bail};
 use cudarc::driver::{
     CudaContext, CudaFunction, CudaModule, CudaSlice, CudaStream, CudaView, CudaViewMut,
     DevicePtr as CudarcDevicePtr, DeviceRepr, DriverError, ValidAsZeroBits, result, sys,
 };
 use cudarc::nvrtc::Ptx;
-use parking_lot::Mutex;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 pub type DeviceBuf<T> = CudaSlice<T>;
@@ -43,41 +41,30 @@ pub(crate) fn raw_context() -> Result<&'static Arc<CudaContext>> {
 }
 
 pub fn bind_context() -> Result<()> {
-    let _ = raw_context()?;
-    Ok(())
+    raw_context().map(drop)
 }
 
 pub fn init_device(device_id: i32) -> Result<GpuInfo> {
-    let ctx = match CONTEXT.get() {
-        Some(ctx) => {
-            if ctx.ordinal() != device_id as usize {
-                bail!(
-                    "CUDA already initialised on device {}, cannot switch to {device_id}",
-                    ctx.ordinal()
-                );
-            }
-            ctx
-        }
-        None => {
-            let ctx = CudaContext::new(device_id as usize)?;
-            // SAFETY: murmur orders all buffer uses on one stream itself (or synchronizes).
-            unsafe { ctx.disable_event_tracking() };
-            let _ = CONTEXT.set(ctx);
-            CONTEXT.get().unwrap()
-        }
-    };
+    if CONTEXT.get().is_none() {
+        let ctx = CudaContext::new(device_id as usize)?;
+        // SAFETY: murmur orders all buffer uses on one stream itself (or synchronizes).
+        unsafe { ctx.disable_event_tracking() };
+        let _ = CONTEXT.set(ctx);
+    }
+    let ctx = CONTEXT.get().unwrap();
+    if ctx.ordinal() != device_id as usize {
+        bail!(
+            "CUDA already initialised on device {}, cannot switch to {device_id}",
+            ctx.ordinal()
+        );
+    }
     ctx.bind_to_thread()?;
     let (major, minor) = ctx.compute_capability()?;
     let arch_code = major * 10 + minor;
     let sms = ctx.attribute(sys::CUdevice_attribute::CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)?;
-    let (free, total) = mem_info()?;
     Ok(GpuInfo {
-        device_id,
         arch: format!("sm_{arch_code}"),
-        arch_code,
         sm_count: sms,
-        free_bytes: free,
-        total_bytes: total,
     })
 }
 
@@ -100,44 +87,16 @@ pub fn alloc_zeros<T: Pod>(stream: &Stream, len: usize) -> Result<DeviceBuf<T>> 
     Ok(stream.alloc_zeros::<T>(len)?)
 }
 
-pub fn alloc_empty<T: Pod>(stream: &Stream) -> Result<DeviceBuf<T>> {
-    Ok(stream.null()?)
-}
-
 pub fn memcpy_htod<T: Pod>(
     stream: &Stream,
     data: &[T],
     dst: &mut DeviceViewMut<'_, T>,
 ) -> Result<()> {
-    stream.memcpy_htod(data, dst)?;
-    Ok(())
+    Ok(stream.memcpy_htod(data, dst)?)
 }
 
 pub fn memcpy_dtoh<T: Pod>(stream: &Stream, src: &DeviceView<'_, T>, dst: &mut [T]) -> Result<()> {
-    stream.memcpy_dtoh(&src.slice(..dst.len()), dst)?;
-    Ok(())
-}
-
-pub fn memcpy_dtod<T: Pod>(
-    stream: &Stream,
-    src: &DeviceView<'_, T>,
-    dst: &mut DeviceViewMut<'_, T>,
-) -> Result<()> {
-    stream.memcpy_dtod(src, dst)?;
-    Ok(())
-}
-
-pub fn memset_zeros<T: Pod>(stream: &Stream, dst: &mut DeviceViewMut<'_, T>) -> Result<()> {
-    stream.memset_zeros(dst)?;
-    Ok(())
-}
-
-pub fn device_identity() -> Result<(String, i32)> {
-    let ctx = raw_context()?;
-    let name = ctx.name()?;
-    let mut version = 0;
-    unsafe { sys::cuDriverGetVersion(&mut version).result()? };
-    Ok((name, version))
+    Ok(stream.memcpy_dtoh(&src.slice(..dst.len()), dst)?)
 }
 
 fn module() -> Result<&'static Arc<CudaModule>> {
@@ -150,76 +109,41 @@ fn module() -> Result<&'static Arc<CudaModule>> {
 }
 
 pub fn preload_module() -> Result<()> {
-    let _ = module()?;
-    Ok(())
+    module().map(drop)
 }
 
 pub(crate) struct Kernel {
     f: CudaFunction,
     name: &'static str,
-    max_smem: AtomicUsize,
-    smem_lock: Mutex<()>,
 }
 
 impl Kernel {
-    fn lookup(name: &'static str) -> Result<Self> {
+    pub(crate) fn lookup(name: &'static str) -> Result<Self> {
         let f = module()?
             .load_function(name)
             .map_err(|e| anyhow!("kernel {name} not found in the embedded module: {e}"))?;
-        Ok(Kernel {
-            f,
-            name,
-            max_smem: AtomicUsize::new(0),
-            smem_lock: Mutex::new(()),
-        })
-    }
-
-    pub(crate) fn cached(
-        slot: &'static OnceLock<Kernel>,
-        name: &'static str,
-    ) -> Result<&'static Kernel> {
-        if let Some(k) = slot.get() {
-            return Ok(k);
-        }
-        let k = Kernel::lookup(name)?;
-        Ok(slot.get_or_init(|| k))
-    }
-
-    fn ensure_dynamic_smem(&self, bytes: usize) -> Result<()> {
-        if bytes == 0 || bytes <= self.max_smem.load(Ordering::Acquire) {
-            return Ok(());
-        }
-        let _guard = self.smem_lock.lock();
-        if bytes <= self.max_smem.load(Ordering::Relaxed) {
-            return Ok(());
-        }
-        self.f
-            .set_attribute(
-                sys::CUfunction_attribute::CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
-                bytes as i32,
-            )
-            .map_err(|e| anyhow!("{}: dynamic shared memory opt-in: {e}", self.name))?;
-        self.max_smem.store(bytes, Ordering::Release);
-        Ok(())
+        Ok(Kernel { f, name })
     }
 
     pub(crate) unsafe fn launch(
         &self,
-        grid: impl Into<Dim3>,
-        block: impl Into<Dim3>,
-        smem: usize,
+        launch: Launch,
         stream: &Stream,
         args: &mut [*mut c_void],
     ) -> Result<()> {
         bind_context()?;
-        self.ensure_dynamic_smem(smem)?;
-        let (g, b) = (grid.into(), block.into());
+        let (gx, gy) = launch.grid;
+        let run = if launch.cooperative {
+            result::launch_cooperative_kernel
+        } else {
+            result::launch_kernel
+        };
         unsafe {
-            result::launch_kernel(
+            run(
                 self.f.cu_function(),
-                (g.x, g.y, g.z),
-                (b.x, b.y, b.z),
-                smem as u32,
+                (gx, gy, 1),
+                (launch.block, 1, 1),
+                launch.smem as u32,
                 stream.cu_stream(),
                 args,
             )

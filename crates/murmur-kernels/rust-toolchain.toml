@@ -1,5 +1,5 @@
 # This crate is compiled by cuda-oxide, whose rustc codegen backend is built against this exact
-# compiler (it needs rustc-dev, and llvm-tools for llc). It applies only here: the tusk server
+# compiler (it needs rustc-dev, and llvm-tools for llc). It applies only here: the murmur host
 # crate builds with any recent stable toolchain. Keep in step with the cuda-rust rev in
 # Cargo.toml and ../../flake.nix.
 [toolchain]

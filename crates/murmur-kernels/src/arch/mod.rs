@@ -19,21 +19,11 @@ pub use rocm::*;
 #[cfg(feature = "cuda")]
 macro_rules! gpu_kernel {
     (
-        $(#[$meta:meta])*
-        launch_bounds($threads:expr $(, $blocks:expr)?);
+        $(launch_bounds($threads:expr $(, $blocks:expr)?);)?
         pub unsafe fn $name:ident($($params:tt)*) $body:block
     ) => {
-        $(#[$meta])*
         #[::cuda_device::kernel]
-        #[::cuda_device::launch_bounds($threads $(, $blocks)?)]
-        pub unsafe fn $name($($params)*) $body
-    };
-    (
-        $(#[$meta:meta])*
-        pub unsafe fn $name:ident($($params:tt)*) $body:block
-    ) => {
-        $(#[$meta])*
-        #[::cuda_device::kernel]
+        $(#[::cuda_device::launch_bounds($threads $(, $blocks)?)])?
         pub unsafe fn $name($($params)*) $body
     };
 }
@@ -41,131 +31,36 @@ macro_rules! gpu_kernel {
 #[cfg(feature = "rocm")]
 macro_rules! gpu_kernel {
     (
-        $(#[$meta:meta])*
-        launch_bounds($threads:expr $(, $blocks:expr)?);
+        $(launch_bounds($threads:expr $(, $blocks:expr)?);)?
         pub unsafe fn $name:ident($($params:tt)*) $body:block
     ) => {
-        $(#[$meta])*
-        #[unsafe(no_mangle)]
-        pub unsafe extern "gpu-kernel" fn $name($($params)*) $body
-    };
-    (
-        $(#[$meta:meta])*
-        pub unsafe fn $name:ident($($params:tt)*) $body:block
-    ) => {
-        $(#[$meta])*
         #[unsafe(no_mangle)]
         pub unsafe extern "gpu-kernel" fn $name($($params)*) $body
     };
 }
 
-/// Requests full loop unrolling on CUDA (`cuda-oxide`); LLVM `-O3` handles unrolling on AMDGCN.
-#[allow(unused_macros)]
-#[cfg(feature = "cuda")]
-macro_rules! unroll {
-    () => {
-        ::cuda_device::thread::__unroll_config(const { ::cuda_device::thread::__unroll_factor(0) });
-    };
-}
-
-#[allow(unused_macros)]
-#[cfg(feature = "rocm")]
-macro_rules! unroll {
-    () => {};
-}
-
-/// Declares workgroup-shared memory buffers (16-byte aligned) and binds each `$var` to a `*mut $ty`.
+/// Declares a single workgroup-shared memory buffer (16-byte aligned) and binds `$var` to `*mut $ty`.
 ///
 /// - On CUDA: allocates `static mut SharedArray<$ty, $len, 16>`.
-/// - On ROCm: carves 16-byte-aligned offsets out of launch-sized dynamic LDS
-///   (`gpu_launch_sized_workgroup_mem`), and exports `__murmur_lds_<kernel>` so `build.rs`
-///   automatically adds the static LDS requirement to every host launch.
+/// - On ROCm: uses launch-sized dynamic LDS and exports `__murmur_lds_<kernel>` so `build.rs`
+///   adds the static LDS requirement to every host launch.
 #[cfg(feature = "cuda")]
 macro_rules! shared_mem {
-    (
-        $kernel:ident;
-        $( $var:ident : [$ty:ty; $len:expr] ),+ $(,)?
-    ) => {
-        $(
-            let $var: *mut $ty = {
-                static mut BUF: ::cuda_device::SharedArray<$ty, { $len }, 16> =
-                    ::cuda_device::SharedArray::UNINIT;
-                ::core::ptr::addr_of_mut!(BUF) as *mut $ty
-            };
-        )+
-    };
-    (
-        $kernel:ident;
-        $( $var:ident : [$ty:ty; $len:expr], )+
-        @dynamic $dyn_var:ident : $dyn_ty:ty $(,)?
-    ) => {
-        $(
-            let $var: *mut $ty = {
-                static mut BUF: ::cuda_device::SharedArray<$ty, { $len }, 16> =
-                    ::cuda_device::SharedArray::UNINIT;
-                ::core::ptr::addr_of_mut!(BUF) as *mut $ty
-            };
-        )+
-        let $dyn_var: *mut $dyn_ty = ::cuda_device::DynamicSharedArray::<$dyn_ty>::get();
+    ($kernel:ident; $var:ident : [$ty:ty; $len:expr]) => {
+        let $var: *mut $ty = {
+            static mut BUF: ::cuda_device::SharedArray<$ty, { $len }, 16> =
+                ::cuda_device::SharedArray::UNINIT;
+            ::core::ptr::addr_of_mut!(BUF) as *mut $ty
+        };
     };
 }
 
 #[cfg(feature = "rocm")]
 macro_rules! shared_mem {
-    (
-        $kernel:ident;
-        $( $var:ident : [$ty:ty; $len:expr] ),+ $(,)?
-    ) => {
-        const __MURMUR_LDS_TOTAL: u32 = {
-            let mut off: usize = 0;
-            $(
-                let bytes = ::core::mem::size_of::<$ty>() * ($len);
-                off = (off + bytes + 15) & !15;
-            )+
-            off as u32
-        };
+    ($kernel:ident; $var:ident : [$ty:ty; $len:expr]) => {
         #[used]
         #[unsafe(export_name = concat!("__murmur_lds_", stringify!($kernel)))]
-        static __MURMUR_LDS_SYM: u32 = __MURMUR_LDS_TOTAL;
-        let __murmur_lds_base = $crate::arch::dynamic_smem_u8();
-        let mut __murmur_lds_off: usize = 0;
-        $(
-            #[allow(unused_assignments)]
-            let $var: *mut $ty = {
-                let p = unsafe { __murmur_lds_base.add(__murmur_lds_off) } as *mut $ty;
-                let bytes = ::core::mem::size_of::<$ty>() * ($len);
-                __murmur_lds_off = (__murmur_lds_off + bytes + 15) & !15;
-                p
-            };
-        )+
-        let _ = __murmur_lds_off;
-    };
-    (
-        $kernel:ident;
-        $( $var:ident : [$ty:ty; $len:expr], )+
-        @dynamic $dyn_var:ident : $dyn_ty:ty $(,)?
-    ) => {
-        const __MURMUR_LDS_TOTAL: u32 = {
-            let mut off: usize = 0;
-            $(
-                let bytes = ::core::mem::size_of::<$ty>() * ($len);
-                off = (off + bytes + 15) & !15;
-            )+
-            off as u32
-        };
-        #[used]
-        #[unsafe(export_name = concat!("__murmur_lds_", stringify!($kernel)))]
-        static __MURMUR_LDS_SYM: u32 = __MURMUR_LDS_TOTAL;
-        let __murmur_lds_base = $crate::arch::dynamic_smem_u8();
-        let mut __murmur_lds_off: usize = 0;
-        $(
-            let $var: *mut $ty = {
-                let p = unsafe { __murmur_lds_base.add(__murmur_lds_off) } as *mut $ty;
-                let bytes = ::core::mem::size_of::<$ty>() * ($len);
-                __murmur_lds_off = (__murmur_lds_off + bytes + 15) & !15;
-                p
-            };
-        )+
-        let $dyn_var: *mut $dyn_ty = unsafe { __murmur_lds_base.add(__murmur_lds_off) } as *mut $dyn_ty;
+        static __MURMUR_LDS_SYM: u32 = (::core::mem::size_of::<$ty>() * ($len)) as u32;
+        let $var: *mut $ty = $crate::arch::dynamic_smem_u8() as *mut $ty;
     };
 }

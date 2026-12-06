@@ -1,8 +1,6 @@
 //! CUDA (`cuda-oxide` / PTX) target primitives.
 
-#![allow(dead_code)]
-
-use cuda_device::{ptx_asm, thread, warp};
+use cuda_device::{ptx_asm, thread};
 
 #[inline(always)]
 pub fn tid() -> i32 {
@@ -21,20 +19,16 @@ pub fn bid_y() -> i32 {
     thread::blockIdx_y() as i32
 }
 #[inline(always)]
-pub fn bid_z() -> i32 {
-    thread::blockIdx_z() as i32
-}
-#[inline(always)]
-pub fn nbid_x() -> i32 {
-    thread::gridDim_x() as i32
-}
-#[inline(always)]
 pub fn nbid_y() -> i32 {
     thread::gridDim_y() as i32
 }
 #[inline(always)]
 pub fn sync() {
     thread::sync_threads();
+}
+#[inline(always)]
+pub unsafe fn grid_sync(_barrier: *mut u32, _expected: u32) {
+    cuda_device::grid::sync();
 }
 
 /// f32 -> bf16 bits, round to nearest even (`cvt.rn.bf16.f32`).
@@ -73,10 +67,9 @@ pub fn f2i_rn(x: f32) -> i32 {
     r
 }
 
-#[inline(always)]
-pub fn rsqrtf(x: f32) -> f32 {
-    cuda_device::float::rsqrt_approx_f32(x)
-}
+pub use cuda_device::float::rsqrt_approx_f32 as rsqrtf;
+pub use cuda_device::warp::shuffle_xor_f32;
+pub use libm::atan2f;
 
 #[inline(always)]
 pub fn sqrtf(x: f32) -> f32 {
@@ -89,23 +82,8 @@ pub fn sinf(x: f32) -> f32 {
 }
 
 #[inline(always)]
-pub fn cosf(x: f32) -> f32 {
-    x.cos()
-}
-
-#[inline(always)]
-pub fn atan2f(y: f32, x: f32) -> f32 {
-    libm::atan2f(y, x)
-}
-
-#[inline(always)]
 pub fn expf(x: f32) -> f32 {
     x.exp()
-}
-
-#[inline(always)]
-pub fn logf(x: f32) -> f32 {
-    x.ln()
 }
 
 #[inline(always)]
@@ -116,9 +94,4 @@ pub fn tanhf(x: f32) -> f32 {
 #[inline(always)]
 pub fn floorf(x: f32) -> f32 {
     x.floor()
-}
-
-#[inline(always)]
-pub fn shuffle_xor_f32(v: f32, mask: u32) -> f32 {
-    warp::shuffle_xor_f32(v, mask)
 }

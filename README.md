@@ -1,6 +1,6 @@
 # Murmur
 
-Pure-Rust GPU inference engine for [`hexgrad/Kokoro-82M`](https://huggingface.co/hexgrad/Kokoro-82M) (zero Python, PyTorch, `espeak-ng`, or C/C++ FFI).
+Inference engine for [`hexgrad/Kokoro-82M`](https://huggingface.co/hexgrad/Kokoro-82M) 
 
 ## Supported hardware & precisions
 
@@ -25,13 +25,13 @@ End-to-end 24 kHz mono synthesis (`p50`, `af_heart`, `speed=1.0`):
 
 | GPU | Arch | Mode | `short` (1.55 s) | `medium` (3.15 s) | `long` (6.00 s) | `max` (25.25 s) |
 |---|---|---|---:|---:|---:|---:|
-| NVIDIA RTX PRO 6000 Blackwell | `sm_120` | `int8` | **5.61 ms (276.3x)** | **7.83 ms (402.4x)** | **13.89 ms (431.8x)** | **45.88 ms (550.3x)** |
-| NVIDIA L40S | `sm_89` | `int8` | **5.29 ms (293.3x)** | **7.47 ms (421.4x)** | **11.55 ms (519.4x)** | **54.48 ms (463.5x)** |
-| NVIDIA RTX 3060 12 GB | `sm_86` | `int8` | **12.50 ms (124.0x)** | **20.34 ms (154.9x)** | **34.39 ms (174.5x)** | **139.50 ms (181.0x)** |
+| NVIDIA RTX PRO 6000 Blackwell | `sm_120` | `int8` | **4.84 ms (320.5x)** | **6.26 ms (503.2x)** | **10.84 ms (553.7x)** | **33.22 ms (760.0x)** |
+| NVIDIA L40S | `sm_89` | `int8` | **4.59 ms (337.8x)** | **6.23 ms (505.8x)** | **9.23 ms (650.1x)** | **40.11 ms (629.5x)** |
+| NVIDIA RTX 3060 12 GB | `sm_86` | `int8` | **12.38 ms (125.2x)** | **20.29 ms (155.2x)** | **34.14 ms (175.7x)** | **139.49 ms (181.0x)** |
 | NVIDIA RTX 3060 12 GB | `sm_86` | `bf16` | 15.51 ms (100.0x) | 28.43 ms (110.8x) | 47.73 ms (125.7x) | 187.66 ms (134.5x) |
 | NVIDIA RTX 3060 12 GB | `sm_86` | `fp32` | 24.55 ms (63.1x) | 44.47 ms (70.8x) | 80.00 ms (75.0x) | 328.92 ms (76.8x) |
 | NVIDIA RTX 3060 12 GB | `sm_86` | PyTorch FP32 | 67.24 ms (23.1x) | 61.22 ms (51.5x) | 139.64 ms (43.0x) | 402.40 ms (62.7x) |
-| AMD Strix Halo (ROCm 7.2) | `gfx1151` | `int8` | **23.62 ms (65.6x)** | **40.17 ms (78.4x)** | **67.78 ms (88.5x)** | **288.35 ms (87.6x)** |
+| AMD Strix Halo (ROCm 7.2) | `gfx1151` | `int8` | **16.52 ms (93.8x)** | **26.45 ms (119.1x)** | **43.29 ms (138.6x)** | **185.65 ms (136.0x)** |
 
 ## Quick start
 
@@ -66,12 +66,6 @@ All GPU kernels live in `crates/murmur-kernels` and share model-level implementa
 - **ROCm:** compiled directly to AMDGCN HSACO (`rustc --target amdgcn-amd-amdhsa -Z build-std=core`) with native RDNA 3.5 `v_wmma_i32_16x16x16_iu8`; `crates/murmur/build.rs` parses the emitted LLVM IR to generate typed host launch wrappers and static LDS sizing.
 
 Both backends use Rust 1.99.1 with `rust-src`, `rustc-dev`, and `llvm-tools` (pinned in `crates/murmur-kernels/rust-toolchain.toml` and provided by `nix develop` / `nix develop .#rocm`).
-
-### API & timestamps
-
-- `POST /v1/audio/speech` — OpenAI-compatible TTS (`stream: true | false`, `response_format`: `mp3`, `wav`, `pcm`, `flac`, `speed`, OpenAI voice aliases, and weighted voice blends such as `af_heart(2)+af_bella(1)`).
-- `POST /dev/captioned_speech` — Kokoro-FastAPI-compatible speech with word-level `timestamps` (`stream: false` JSON or `stream: true` NDJSON with cumulative chunk offsets).
-- Also exposes `/dev/phonemize`, `/dev/generate_from_phonemes`, `/v1/audio/voices`, `/v1/models`, `/health`, and `/metrics`.
 
 ## Testing and verification
 

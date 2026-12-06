@@ -9,10 +9,15 @@ use std::process::Command;
 // In both cases, generates typed host launch wrappers in $OUT_DIR/kernels.rs.
 
 fn main() {
-    println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed=../murmur-kernels/src");
-    println!("cargo:rerun-if-changed=../murmur-kernels/Cargo.toml");
-    println!("cargo:rerun-if-changed=../murmur-kernels/Cargo.lock");
+    for p in [
+        "build.rs",
+        "../murmur-kernels/src",
+        "../murmur-kernels/Cargo.toml",
+        "../murmur-kernels/Cargo.lock",
+        "../murmur-kernels/rust-toolchain.toml",
+    ] {
+        println!("cargo:rerun-if-changed={p}");
+    }
 
     let cuda = env::var_os("CARGO_FEATURE_CUDA").is_some();
     let rocm = env::var_os("CARGO_FEATURE_ROCM").is_some();
@@ -21,19 +26,36 @@ fn main() {
         "exactly one of features `cuda` or `rocm` must be enabled"
     );
 
+    let kernels_dir =
+        PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap()).join("../murmur-kernels");
+    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+
     if cuda {
-        println!("cargo:rerun-if-env-changed=MURMUR_CUDA_ARCHS");
-        println!("cargo:rerun-if-env-changed=CUDA_PTXAS");
-        println!("cargo:rerun-if-env-changed=CUDA_FATBINARY");
+        for v in [
+            "MURMUR_CUDA_ARCHS",
+            "CARGO_OXIDE",
+            "CUDA_HOME",
+            "CUDA_PTXAS",
+            "CUDA_FATBINARY",
+        ] {
+            println!("cargo:rerun-if-env-changed={v}");
+        }
         // The CUDA driver and cuBLAS are loaded at run time by cudarc; nothing to link.
-        build_cuda_kernels();
+        build_cuda_kernels(&kernels_dir, &out_dir);
     } else {
-        println!("cargo:rerun-if-env-changed=MURMUR_ROCM_ARCH");
-        println!("cargo:rerun-if-env-changed=ROCM_PATH");
-        println!("cargo:rerun-if-env-changed=ROCM_LIB_DIRS");
+        for v in ["MURMUR_ROCM_ARCH", "ROCM_PATH", "ROCM_LIB_DIRS"] {
+            println!("cargo:rerun-if-env-changed={v}");
+        }
         link_rocm_libs();
-        build_rocm_kernels();
+        build_rocm_kernels(&kernels_dir, &out_dir);
     }
+}
+
+fn run(cmd: &mut Command, what: &str) {
+    let status = cmd
+        .status()
+        .unwrap_or_else(|e| panic!("failed to run {what}: {e}"));
+    assert!(status.success(), "{what} failed");
 }
 
 fn sanitize_inner_cargo_env(cmd: &mut Command) {
@@ -44,26 +66,25 @@ fn sanitize_inner_cargo_env(cmd: &mut Command) {
             || k.starts_with("RUSTC")
             || k.starts_with("RUSTDOC")
             || k.starts_with("DEP_")
-            || k == "RUSTFLAGS"
-            || k == "OUT_DIR"
-            || k == "TARGET"
-            || k == "HOST"
-            || k == "NUM_JOBS"
-            || k == "OPT_LEVEL"
-            || k == "DEBUG"
-            || k == "PROFILE"
-            || k == "RUSTUP_TOOLCHAIN";
+            || matches!(
+                &*k,
+                "RUSTFLAGS"
+                    | "OUT_DIR"
+                    | "TARGET"
+                    | "HOST"
+                    | "NUM_JOBS"
+                    | "OPT_LEVEL"
+                    | "DEBUG"
+                    | "PROFILE"
+                    | "RUSTUP_TOOLCHAIN"
+            );
         if cargo_set && !keep {
             cmd.env_remove(&*k);
         }
     }
 }
 
-fn build_cuda_kernels() {
-    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
-    let kernels_dir = manifest_dir.join("../murmur-kernels");
-    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
-
+fn build_cuda_kernels(kernels_dir: &Path, out_dir: &Path) {
     let archs: Vec<u32> = env::var("MURMUR_CUDA_ARCHS")
         .unwrap_or_else(|_| "86;89;120".to_string())
         .split([';', ',', ' '])
@@ -87,15 +108,12 @@ fn build_cuda_kernels() {
     if env::var("CARGO_OXIDE").is_err() {
         cmd.arg("oxide");
     }
-    cmd.arg("build").arg("--arch").arg("sm_86");
-    cmd.current_dir(&kernels_dir);
+    cmd.args(["build", "--arch", "sm_86"]);
+    cmd.current_dir(kernels_dir);
     sanitize_inner_cargo_env(&mut cmd);
     cmd.env("CARGO_TARGET_DIR", out_dir.join("kernels-target-sm86"));
     cmd.env("CUDA_OXIDE_PTX_DIR", &ptx_dir);
-    let status = cmd.status().unwrap_or_else(|e| {
-        panic!("failed to run `cargo oxide` ({e}); the Rust kernels need cuda-oxide's cargo-oxide, see flake.nix")
-    });
-    assert!(status.success(), "cargo oxide build failed for sm_86");
+    run(&mut cmd, "cargo oxide build (sm_86; see flake.nix)");
     let ptx = ptx_dir.join("murmur_kernels.ptx");
     assert!(ptx.exists(), "cargo oxide produced no {}", ptx.display());
 
@@ -115,15 +133,15 @@ fn build_cuda_kernels() {
     let mut images = Vec::new();
     for &arch in &archs {
         let cubin = out_dir.join(format!("murmur_kernels_sm{arch}.cubin"));
-        let status = Command::new(&ptxas)
-            .arg(format!("-arch=sm_{arch}"))
-            .arg("-O3")
-            .arg(&ptx)
-            .arg("-o")
-            .arg(&cubin)
-            .status()
-            .unwrap_or_else(|e| panic!("failed to run ptxas ({ptxas}): {e}"));
-        assert!(status.success(), "ptxas failed for sm_{arch}");
+        run(
+            Command::new(&ptxas)
+                .arg(format!("-arch=sm_{arch}"))
+                .arg("-O3")
+                .arg(&ptx)
+                .arg("-o")
+                .arg(&cubin),
+            &format!("ptxas ({ptxas}) for sm_{arch}"),
+        );
         images.push(format!(
             "--image3=kind=elf,sm={arch},file={}",
             cubin.display()
@@ -132,13 +150,13 @@ fn build_cuda_kernels() {
     images.push(format!("--image3=kind=ptx,sm=86,file={}", ptx.display()));
 
     let fatbin = out_dir.join("murmur_kernels.fatbin");
-    let status = Command::new(&fatbinary)
-        .arg("-64")
-        .arg(format!("--create={}", fatbin.display()))
-        .args(&images)
-        .status()
-        .unwrap_or_else(|e| panic!("failed to run fatbinary ({fatbinary}): {e}"));
-    assert!(status.success(), "fatbinary failed");
+    run(
+        Command::new(&fatbinary)
+            .arg("-64")
+            .arg(format!("--create={}", fatbin.display()))
+            .args(&images),
+        &format!("fatbinary ({fatbinary})"),
+    );
 
     let entries = parse_ptx_entries(&ptx);
     generate_kernel_stubs(&entries, &BTreeMap::new(), &out_dir.join("kernels.rs"));
@@ -157,10 +175,7 @@ fn link_rocm_libs() {
     println!("cargo:rustc-link-lib=rocblas");
 }
 
-fn build_rocm_kernels() {
-    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
-    let kernels_dir = manifest_dir.join("../murmur-kernels");
-    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+fn build_rocm_kernels(kernels_dir: &Path, out_dir: &Path) {
     let arch = env::var("MURMUR_ROCM_ARCH").unwrap_or_else(|_| "gfx1151".to_string());
     let target_dir = out_dir.join(format!("kernels-target-rocm-{arch}"));
 
@@ -177,7 +192,7 @@ fn build_rocm_kernels() {
         "-Z",
         "build-std=core",
     ]);
-    cmd.current_dir(&kernels_dir);
+    cmd.current_dir(kernels_dir);
     sanitize_inner_cargo_env(&mut cmd);
     cmd.env("RUSTC_BOOTSTRAP", "1");
     cmd.env("CARGO_TARGET_DIR", &target_dir);
@@ -186,13 +201,7 @@ fn build_rocm_kernels() {
         format!("-C target-cpu={arch} --emit=llvm-ir,link"),
     );
 
-    let status = cmd.status().unwrap_or_else(|e| {
-        panic!("failed to run cargo build for amdgcn-amd-amdhsa ({e}); see flake.nix .#rocm")
-    });
-    assert!(
-        status.success(),
-        "murmur-kernels ROCm build failed for {arch}"
-    );
+    run(&mut cmd, &format!("murmur-kernels ROCm build for {arch}"));
 
     let release_dir = target_dir.join("amdgcn-amd-amdhsa/release");
     let elf = release_dir.join("murmur_kernels.elf");
@@ -203,100 +212,75 @@ fn build_rocm_kernels() {
     );
     std::fs::copy(&elf, out_dir.join("murmur_kernels.hsaco")).unwrap();
 
-    let deps_dir = release_dir.join("deps");
-    let mut ll_files: Vec<PathBuf> = std::fs::read_dir(&deps_dir)
-        .unwrap()
-        .filter_map(|e| e.ok().map(|e| e.path()))
-        .filter(|p| {
-            p.extension().is_some_and(|e| e == "ll")
-                && p.file_name()
-                    .and_then(|n| n.to_str())
-                    .is_some_and(|n| n.starts_with("murmur_kernels"))
-        })
-        .collect();
-    ll_files.sort_by_key(|p| std::fs::metadata(p).and_then(|m| m.modified()).ok());
-    let ll = ll_files
-        .pop()
-        .unwrap_or_else(|| panic!("no murmur_kernels*.ll found in {}", deps_dir.display()));
-
+    let ll = release_dir.join("deps/murmur_kernels.ll");
     let (entries, lds) = parse_amdgpu_llvm_ir(&ll);
     generate_kernel_stubs(&entries, &lds, &out_dir.join("kernels.rs"));
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum ParamTy {
-    Ptr,
-    I64,
-    I32,
-    F32,
-}
+type Entries = BTreeMap<String, Vec<&'static str>>;
 
-impl ParamTy {
-    fn rust_ty(self) -> &'static str {
-        match self {
-            ParamTy::Ptr => "DevPtr",
-            ParamTy::I64 => "i64",
-            ParamTy::I32 => "i32",
-            ParamTy::F32 => "f32",
+/// Splits `name(p0, p1, ...)` starting at `name`, tracking nested parens so LLVM IR
+/// parameter attributes like `align(16)` don't terminate or split the list prematurely.
+fn split_signature<'a>(s: &'a str, what: &str) -> (&'a str, Vec<&'a str>, &'a str) {
+    let lparen = s.find('(').unwrap_or_else(|| panic!("{what} missing '('"));
+    let name = s[..lparen].trim();
+    let after = &s[lparen + 1..];
+    let (mut depth, mut start) = (1usize, 0usize);
+    let mut params = Vec::new();
+    for (idx, ch) in after.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' if depth > 1 => depth -= 1,
+            ',' | ')' if depth == 1 => {
+                let p = after[start..idx].trim();
+                if !p.is_empty() {
+                    params.push(p);
+                }
+                if ch == ')' {
+                    return (name, params, &after[idx + 1..]);
+                }
+                start = idx + 1;
+            }
+            _ => {}
         }
     }
+    panic!("{what} {name} missing ')'");
 }
 
-fn parse_ptx_entries(ptx: &Path) -> BTreeMap<String, Vec<ParamTy>> {
+fn parse_ptx_entries(ptx: &Path) -> Entries {
     let text = std::fs::read_to_string(ptx).unwrap();
-    let mut entries = BTreeMap::new();
+    let mut entries = Entries::new();
     let mut rest = text.as_str();
     while let Some(pos) = rest.find(".visible .entry ") {
-        rest = &rest[pos + ".visible .entry ".len()..];
-        let lparen = rest.find('(').expect("PTX entry missing '('");
-        let name = rest[..lparen].trim();
-        let after_lparen = &rest[lparen + 1..];
-        let rparen = after_lparen.find(')').expect("PTX entry missing ')'");
-        let param_block = &after_lparen[..rparen];
-        let mut params = Vec::new();
-        for raw in param_block.split(',') {
-            let raw = raw.trim();
-            if raw.is_empty() {
-                continue;
-            }
-            let tokens: Vec<&str> = raw.split_whitespace().collect();
-            assert!(
-                tokens.len() >= 3 && tokens[0] == ".param",
-                "unexpected PTX param in {name}: {raw:?}"
-            );
-            let decl = &tokens[1..tokens.len() - 1];
-            let ty = if decl.contains(&".ptr") {
+        let (name, raw_params, tail) =
+            split_signature(&rest[pos + ".visible .entry ".len()..], "PTX entry");
+        let params = raw_params
+            .into_iter()
+            .map(|raw| {
+                let tokens: Vec<&str> = raw.split_whitespace().collect();
                 assert!(
-                    decl.contains(&".u64") || decl.contains(&".b64"),
-                    "non-64-bit PTX pointer param in {name}: {raw:?}"
+                    tokens.len() >= 3 && tokens[0] == ".param",
+                    "unexpected PTX param in {name}: {raw:?}"
                 );
-                ParamTy::Ptr
-            } else if decl.contains(&".u64") || decl.contains(&".s64") || decl.contains(&".b64") {
-                ParamTy::I64
-            } else if decl.contains(&".u32") || decl.contains(&".s32") || decl.contains(&".b32") {
-                ParamTy::I32
-            } else if decl.contains(&".f32") {
-                ParamTy::F32
-            } else {
-                panic!("unsupported PTX param type in {name}: {raw:?}");
-            };
-            params.push(ty);
-        }
-        let prev = entries.insert(name.to_string(), params);
-        assert!(prev.is_none(), "duplicate PTX entry {name}");
-        rest = &after_lparen[rparen + 1..];
+                let decl = &tokens[1..tokens.len() - 1];
+                match (decl[0], decl.contains(&".ptr")) {
+                    (".u64" | ".b64", true) => "DevPtr",
+                    (".u64" | ".s64" | ".b64", false) => "i64",
+                    (".u32" | ".s32" | ".b32", false) => "i32",
+                    (".f32", false) => "f32",
+                    _ => panic!("unsupported PTX param type in {name}: {raw:?}"),
+                }
+            })
+            .collect();
+        entries.insert(name.to_string(), params);
+        rest = tail;
     }
-    assert!(
-        !entries.is_empty(),
-        "no PTX entries found in {}",
-        ptx.display()
-    );
     entries
 }
 
-fn parse_amdgpu_llvm_ir(ll: &Path) -> (BTreeMap<String, Vec<ParamTy>>, BTreeMap<String, u32>) {
+fn parse_amdgpu_llvm_ir(ll: &Path) -> (Entries, BTreeMap<String, u32>) {
     let text = std::fs::read_to_string(ll).unwrap();
-    let mut entries = BTreeMap::new();
+    let mut entries = Entries::new();
     let mut lds = BTreeMap::new();
 
     for line in text.lines() {
@@ -304,88 +288,37 @@ fn parse_amdgpu_llvm_ir(ll: &Path) -> (BTreeMap<String, Vec<ParamTy>>, BTreeMap<
         if trimmed.starts_with("define ")
             && let Some(pos) = trimmed.find("amdgpu_kernel void @")
         {
-            let rest = &trimmed[pos + "amdgpu_kernel void @".len()..];
-            let lparen = rest.find('(').expect("LLVM IR kernel missing '('");
-            let name = rest[..lparen].trim();
-            let after_lparen = &rest[lparen + 1..];
-            let mut depth = 1usize;
-            let mut rparen = None;
-            for (idx, ch) in after_lparen.char_indices() {
-                match ch {
-                    '(' => depth += 1,
-                    ')' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            rparen = Some(idx);
-                            break;
-                        }
+            let (name, raw_params, _) = split_signature(
+                &trimmed[pos + "amdgpu_kernel void @".len()..],
+                "LLVM IR kernel",
+            );
+            let params = raw_params
+                .into_iter()
+                .map(|raw| match raw.split_whitespace().next().unwrap_or("") {
+                    "ptr" => "DevPtr",
+                    "i64" => "i64",
+                    "i32" => "i32",
+                    "float" => "f32",
+                    other => {
+                        panic!("unsupported LLVM IR param type {other:?} in {name}: {raw:?}")
                     }
-                    _ => {}
-                }
-            }
-            let rparen = rparen.unwrap_or_else(|| panic!("LLVM IR kernel {name} missing ')'"));
-            let param_block = &after_lparen[..rparen];
-            let mut params = Vec::new();
-            let mut start = 0usize;
-            let mut pdepth = 0usize;
-            for (idx, ch) in param_block.char_indices() {
-                match ch {
-                    '(' => pdepth += 1,
-                    ')' => pdepth = pdepth.saturating_sub(1),
-                    ',' if pdepth == 0 => {
-                        if let Some(ty) = parse_llvm_param(&param_block[start..idx], name) {
-                            params.push(ty);
-                        }
-                        start = idx + 1;
-                    }
-                    _ => {}
-                }
-            }
-            if let Some(ty) = parse_llvm_param(&param_block[start..], name) {
-                params.push(ty);
-            }
-            let prev = entries.insert(name.to_string(), params);
-            assert!(prev.is_none(), "duplicate AMDGPU kernel {name}");
+                })
+                .collect();
+            entries.insert(name.to_string(), params);
         } else if let Some(rest) = trimmed.strip_prefix("@__murmur_lds_") {
-            let eq = rest.find(" = ").expect("__murmur_lds symbol missing '='");
-            let kname = rest[..eq].trim();
-            let bytes = if rest.contains("zeroinitializer") {
-                [0u8; 4]
-            } else {
-                let cstart = rest.find("c\"").unwrap_or_else(|| {
-                    panic!("unexpected __murmur_lds initializer for {kname}: {trimmed}")
-                });
-                let after = &rest[cstart + 2..];
-                let cend = after
-                    .find('"')
-                    .expect("unterminated c\"...\" in __murmur_lds");
-                parse_llvm_c_bytes(&after[..cend], kname)
-            };
-            lds.insert(kname.to_string(), u32::from_le_bytes(bytes));
+            let (kname, rhs) = rest.split_once(" = ").expect("__murmur_lds missing '='");
+            let lit = rhs
+                .split_once("c\"")
+                .and_then(|(_, s)| s.split_once('"'))
+                .unwrap_or_else(|| panic!("unexpected __murmur_lds for {kname}: {trimmed}"))
+                .0;
+            lds.insert(
+                kname.trim().to_string(),
+                u32::from_le_bytes(parse_llvm_c_bytes(lit, kname.trim())),
+            );
         }
     }
-    assert!(
-        !entries.is_empty(),
-        "no amdgpu_kernel entries found in {}",
-        ll.display()
-    );
     (entries, lds)
-}
-
-fn parse_llvm_param(raw: &str, kname: &str) -> Option<ParamTy> {
-    let raw = raw.trim();
-    if raw.is_empty() {
-        return None;
-    }
-    let first = raw.split_whitespace().next()?;
-    let ty = match first {
-        "ptr" => ParamTy::Ptr,
-        "i64" => ParamTy::I64,
-        "i32" => ParamTy::I32,
-        "float" => ParamTy::F32,
-        other => panic!("unsupported LLVM IR param type {other:?} in {kname}: {raw:?}"),
-    };
-    Some(ty)
 }
 
 fn parse_llvm_c_bytes(s: &str, kname: &str) -> [u8; 4] {
@@ -402,66 +335,42 @@ fn parse_llvm_c_bytes(s: &str, kname: &str) -> [u8; 4] {
             i += 1;
         }
     }
-    assert_eq!(
-        out.len(),
-        4,
-        "expected 4-byte u32 in __murmur_lds_{kname}, got {out:?}"
-    );
-    [out[0], out[1], out[2], out[3]]
+    out.try_into()
+        .unwrap_or_else(|v| panic!("expected 4-byte u32 in __murmur_lds_{kname}, got {v:?}"))
 }
 
-fn generate_kernel_stubs(
-    entries: &BTreeMap<String, Vec<ParamTy>>,
-    static_lds: &BTreeMap<String, u32>,
-    out: &Path,
-) {
+fn generate_kernel_stubs(entries: &Entries, static_lds: &BTreeMap<String, u32>, out: &Path) {
     use std::fmt::Write as _;
+    assert!(!entries.is_empty(), "no GPU kernel entries found");
 
     let mut code = String::with_capacity(entries.len() * 512);
     code.push_str("// Auto-generated by build.rs from compiled GPU entry points. Do not edit.\n");
     for (name, params) in entries {
         let extra_lds = static_lds.get(name).copied().unwrap_or(0) as usize;
         let _ = writeln!(code, "\npub(crate) fn {name}(");
-        code.push_str("    grid: impl Into<Dim3>,\n");
-        code.push_str("    block: impl Into<Dim3>,\n");
-        code.push_str("    smem: usize,\n");
-        code.push_str("    stream: &Stream,\n");
+        code.push_str("    launch: Launch,\n    stream: &Stream,\n");
         for (i, ty) in params.iter().enumerate() {
-            let _ = writeln!(code, "    p{i}: {},", ty.rust_ty());
+            let _ = writeln!(code, "    mut p{i}: {ty},");
         }
-        code.push_str(") -> anyhow::Result<()> {\n");
-        code.push_str("    static K: OnceLock<Kernel> = OnceLock::new();\n");
-        let _ = writeln!(code, "    let k = Kernel::cached(&K, {name:?})?;");
-        for (i, ty) in params.iter().enumerate() {
-            match ty {
-                ParamTy::Ptr => {
-                    let _ = writeln!(code, "    let mut a{i} = p{i}.0;");
-                }
-                ParamTy::I64 | ParamTy::I32 | ParamTy::F32 => {
-                    let _ = writeln!(code, "    let mut a{i} = p{i};");
-                }
-            }
-        }
-        code.push_str("    let mut args = [\n");
+        let _ = writeln!(
+            code,
+            ") -> anyhow::Result<()> {{\n    static K: OnceLock<Kernel> = OnceLock::new();\n    let k = Kernel::cached(&K, {name:?})?;\n    let mut args = ["
+        );
         for i in 0..params.len() {
             let _ = writeln!(
                 code,
-                "        std::ptr::from_mut(&mut a{i}).cast::<c_void>(),"
+                "        std::ptr::from_mut(&mut p{i}).cast::<c_void>(),"
             );
         }
-        code.push_str("    ];\n");
-        code.push_str(
-            "    // SAFETY: parameter count and ABI types match the compiled GPU entry.\n",
-        );
-        if extra_lds > 0 {
-            let _ = writeln!(
-                code,
-                "    unsafe {{ k.launch(grid, block, smem + {extra_lds}, stream, &mut args) }}"
-            );
+        let launch_expr = if extra_lds == 0 {
+            "launch".to_string()
         } else {
-            code.push_str("    unsafe { k.launch(grid, block, smem, stream, &mut args) }\n");
-        }
-        code.push_str("}\n");
+            format!("Launch {{ smem: launch.smem + {extra_lds}, ..launch }}")
+        };
+        let _ = writeln!(
+            code,
+            "    ];\n    // SAFETY: parameter count and ABI types match the compiled GPU entry (`DevPtr` is `repr(transparent)`).\n    unsafe {{ k.launch({launch_expr}, stream, &mut args) }}\n}}"
+        );
     }
     std::fs::write(out, code).unwrap();
 }

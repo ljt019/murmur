@@ -1,85 +1,44 @@
 //! Kokoro-82M configuration (`config.json`) and HuggingFace snapshot resolution/download.
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{Context, Result, bail};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::collections::HashMap;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 use tracing::info;
 
 pub const DEFAULT_REPO_ID: &str = "hexgrad/Kokoro-82M";
 pub const SAMPLE_RATE: u32 = 24_000;
 pub const MAX_PHONEMES: usize = 510;
 
-#[allow(dead_code)]
-#[derive(Debug, Clone, Deserialize)]
-pub struct IstftNetConfig {
-    pub upsample_kernel_sizes: Vec<usize>,
-    pub upsample_rates: Vec<usize>,
-    pub gen_istft_hop_size: usize,
-    pub gen_istft_n_fft: usize,
-    pub resblock_dilation_sizes: Vec<Vec<usize>>,
-    pub resblock_kernel_sizes: Vec<usize>,
-    pub upsample_initial_channel: usize,
-}
-
-#[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 pub struct PlbertConfig {
-    pub hidden_size: usize,
-    pub num_attention_heads: usize,
-    pub intermediate_size: usize,
     pub max_position_embeddings: usize,
-    pub num_hidden_layers: usize,
-    #[serde(default)]
-    pub dropout: f32,
 }
 
-#[allow(dead_code)]
 #[derive(Debug, Clone, Deserialize)]
 pub struct KokoroConfig {
-    pub istftnet: IstftNetConfig,
-    pub dim_in: usize,
-    pub hidden_dim: usize,
-    pub max_conv_dim: usize,
-    pub max_dur: usize,
-    pub multispeaker: bool,
-    pub n_layer: usize,
-    pub n_mels: usize,
-    pub n_token: usize,
-    pub style_dim: usize,
-    pub text_encoder_kernel_size: usize,
     pub plbert: PlbertConfig,
-    pub vocab: HashMap<String, i32>,
+    pub vocab: HashMap<char, i32>,
 }
 
 impl KokoroConfig {
     pub fn load(path: &Path) -> Result<Self> {
         let text = fs::read_to_string(path)
             .with_context(|| format!("reading config {}", path.display()))?;
-        let cfg: Self = serde_json::from_str(&text)
-            .with_context(|| format!("parsing config {}", path.display()))?;
-        Ok(cfg)
-    }
-
-    pub fn char_vocab(&self) -> HashMap<char, i32> {
-        let mut map = HashMap::with_capacity(self.vocab.len());
-        for (k, &v) in &self.vocab {
-            let mut chars = k.chars();
-            if let (Some(c), None) = (chars.next(), chars.next()) {
-                map.insert(c, v);
-            }
-        }
-        map
+        serde_json::from_str(&text).with_context(|| format!("parsing config {}", path.display()))
     }
 
     /// Converts a phoneme string to `[0, id_0, ..., id_{n-1}, 0]` matching `KModel.forward`.
     pub fn encode_phonemes(&self, phonemes: &str) -> Result<Vec<i32>> {
-        let char_vocab = self.char_vocab();
         let mut ids = Vec::with_capacity(phonemes.chars().count() + 2);
         ids.push(0);
         for ch in phonemes.chars() {
-            if let Some(&id) = char_vocab.get(&ch) {
+            if let Some(&id) = self.vocab.get(&ch) {
                 ids.push(id);
             }
         }
@@ -95,24 +54,69 @@ impl KokoroConfig {
     }
 }
 
+fn env_path(var: &str) -> Option<PathBuf> {
+    std::env::var(var)
+        .ok()
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+}
+
+fn cache_base_dir() -> PathBuf {
+    env_path("XDG_CACHE_HOME").unwrap_or_else(|| {
+        std::env::home_dir()
+            .unwrap_or_else(|| PathBuf::from("/tmp"))
+            .join(".cache")
+    })
+}
+
+pub fn murmur_cache_dir() -> PathBuf {
+    cache_base_dir().join("murmur")
+}
+
 fn hf_cache_dir() -> PathBuf {
-    if let Ok(p) = std::env::var("HF_HUB_CACHE") {
-        return PathBuf::from(p);
+    env_path("HF_HUB_CACHE")
+        .or_else(|| env_path("HF_HOME").map(|p| p.join("hub")))
+        .unwrap_or_else(|| cache_base_dir().join("huggingface/hub"))
+}
+
+const MODEL_FILES: [&str; 2] = ["config.json", "kokoro-v1_0.pth"];
+
+fn is_complete_model_dir(p: &Path) -> bool {
+    MODEL_FILES.iter().all(|f| p.join(f).exists())
+}
+
+/// Checks local caches for an existing Kokoro-82M directory without triggering downloads.
+pub fn find_existing_model_dir(explicit: Option<&Path>) -> Option<PathBuf> {
+    if let Some(p) = explicit {
+        return Some(p.to_path_buf());
     }
-    if let Ok(p) = std::env::var("HF_HOME") {
-        return PathBuf::from(p).join("hub");
+    let hf_repo = hf_cache_dir().join("models--hexgrad--Kokoro-82M");
+    let hf_snaps = hf_repo.join("snapshots");
+    if let Ok(rev) = fs::read_to_string(hf_repo.join("refs/main")) {
+        let snap = hf_snaps.join(rev.trim());
+        if is_complete_model_dir(&snap) {
+            return Some(snap);
+        }
     }
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_string());
-    PathBuf::from(home).join(".cache/huggingface/hub")
+    if let Some(snap) = fs::read_dir(&hf_snaps)
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| is_complete_model_dir(p))
+        .max()
+    {
+        return Some(snap);
+    }
+    Some(murmur_cache_dir().join("kokoro-82m")).filter(|p| is_complete_model_dir(p))
 }
 
 /// Resolves a local Kokoro-82M directory, checking:
 /// 1. Explicit `--model-dir` path
-/// 2. Existing HuggingFace hub snapshot in `$HF_HOME/hub/models--hexgrad--Kokoro-82M/snapshots/*`
+/// 2. Existing HuggingFace hub snapshot (`refs/main` first, then `snapshots/*`)
 /// 3. Downloading `config.json` and `kokoro-v1_0.pth` into `~/.cache/murmur/kokoro-82m/` if needed.
 pub fn resolve_model_dir(explicit: Option<&Path>) -> Result<PathBuf> {
     if let Some(p) = explicit {
-        if p.join("kokoro-v1_0.pth").exists() && p.join("config.json").exists() {
+        if is_complete_model_dir(p) {
             return Ok(p.to_path_buf());
         }
         bail!(
@@ -120,37 +124,28 @@ pub fn resolve_model_dir(explicit: Option<&Path>) -> Result<PathBuf> {
             p.display()
         );
     }
-
-    let hf_snaps = hf_cache_dir().join("models--hexgrad--Kokoro-82M/snapshots");
-    if let Ok(entries) = fs::read_dir(&hf_snaps) {
-        let mut dirs: Vec<PathBuf> = entries
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.join("kokoro-v1_0.pth").exists() && p.join("config.json").exists())
-            .collect();
-        dirs.sort();
-        if let Some(snap) = dirs.pop() {
-            return Ok(snap);
-        }
+    if let Some(found) = find_existing_model_dir(None) {
+        return Ok(found);
     }
 
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/root".to_string());
-    let local_cache = PathBuf::from(home).join(".cache/murmur/kokoro-82m");
-    if local_cache.join("kokoro-v1_0.pth").exists() && local_cache.join("config.json").exists() {
-        return Ok(local_cache);
+    let local_cache = murmur_cache_dir().join("kokoro-82m");
+    for file in MODEL_FILES {
+        download_hf_file(DEFAULT_REPO_ID, file, &local_cache.join(file))?;
     }
-
-    fs::create_dir_all(local_cache.join("voices"))?;
-    download_hf_file(
-        DEFAULT_REPO_ID,
-        "config.json",
-        &local_cache.join("config.json"),
-    )?;
-    download_hf_file(
-        DEFAULT_REPO_ID,
-        "kokoro-v1_0.pth",
-        &local_cache.join("kokoro-v1_0.pth"),
-    )?;
     Ok(local_cache)
+}
+
+fn extract_sha256_etag(raw: &str) -> Option<String> {
+    let trimmed = raw
+        .trim()
+        .strip_prefix("W/")
+        .unwrap_or(raw.trim())
+        .trim_matches('"');
+    if trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(trimmed.to_ascii_lowercase())
+    } else {
+        None
+    }
 }
 
 pub fn download_hf_file(repo_id: &str, filename: &str, dest: &Path) -> Result<()> {
@@ -162,23 +157,114 @@ pub fn download_hf_file(repo_id: &str, filename: &str, dest: &Path) -> Result<()
     }
     let url = format!("https://huggingface.co/{repo_id}/resolve/main/{filename}");
     info!("Downloading {url} -> {}", dest.display());
-    let client = reqwest::blocking::Client::builder()
-        .timeout(std::time::Duration::from_secs(600))
-        .build()?;
-    let mut req = client.get(&url);
+
+    // Issue the initial HF request without auto-redirect so we capture `x-linked-etag` (the true
+    // LFS SHA-256) from huggingface.co and never forward `HF_TOKEN` to third-party CDN hosts.
+    let base_cfg = || {
+        ureq::Agent::config_builder()
+            .timeout_connect(Some(Duration::from_secs(30)))
+            .timeout_recv_response(Some(Duration::from_secs(60)))
+    };
+    let no_redirect_agent: ureq::Agent = base_cfg()
+        .max_redirects(0)
+        .http_status_as_error(false)
+        .build()
+        .into();
+    let mut req = no_redirect_agent.get(&url);
     if let Ok(tok) = std::env::var("HF_TOKEN")
         && !tok.is_empty()
     {
-        req = req.bearer_auth(tok);
+        req = req.header("Authorization", &format!("Bearer {tok}"));
     }
-    let resp = req
-        .send()
-        .with_context(|| format!("GET {url}"))?
-        .error_for_status()
-        .map_err(|e| anyhow!("HF download failed for {url}: {e}"))?;
-    let bytes = resp.bytes()?;
-    let tmp = dest.with_extension("tmp");
-    fs::write(&tmp, &bytes)?;
-    fs::rename(&tmp, dest)?;
-    Ok(())
+    let initial = req.call().with_context(|| format!("GET {url}"))?;
+    let expected_sha256 = initial
+        .headers()
+        .get("x-linked-etag")
+        .and_then(|v| v.to_str().ok())
+        .and_then(extract_sha256_etag);
+
+    let resp = if initial.status().is_redirection() {
+        let loc = initial
+            .headers()
+            .get("location")
+            .and_then(|v| v.to_str().ok())
+            .with_context(|| format!("redirect without Location header for {url}"))?
+            .to_string();
+        let target_url = if loc.starts_with("http://") || loc.starts_with("https://") {
+            loc
+        } else {
+            format!("https://huggingface.co{loc}")
+        };
+        let cdn_agent: ureq::Agent = base_cfg()
+            .timeout_per_call(Some(Duration::from_secs(1800)))
+            .build()
+            .into();
+        cdn_agent
+            .get(&target_url)
+            .call()
+            .with_context(|| format!("GET {target_url}"))?
+    } else if initial.status().is_success() {
+        initial
+    } else {
+        bail!("HF download failed for {url}: HTTP {}", initial.status());
+    };
+
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let tmp = dest.with_file_name(format!(
+        ".{}.{pid}.{seq}.tmp",
+        dest.file_name().and_then(|n| n.to_str()).unwrap_or("dl")
+    ));
+
+    let write_res: Result<()> = (|| {
+        let mut reader = resp.into_body().into_reader();
+        let mut file =
+            File::create(&tmp).with_context(|| format!("creating temp file {}", tmp.display()))?;
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            file.write_all(&buf[..n])?;
+            hasher.update(&buf[..n]);
+        }
+        file.flush()?;
+        drop(file);
+        if let Some(expected) = expected_sha256 {
+            let actual: String = hasher
+                .finalize()
+                .iter()
+                .map(|b| format!("{b:02x}"))
+                .collect();
+            if actual != expected {
+                bail!("SHA-256 mismatch for {url}: expected {expected}, got {actual}");
+            }
+        }
+        fs::rename(&tmp, dest)
+            .with_context(|| format!("renaming {} -> {}", tmp.display(), dest.display()))
+    })();
+
+    if write_res.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    write_res
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_hf_sha256_etags() {
+        let h = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        assert_eq!(extract_sha256_etag(&format!("\"{h}\"")).as_deref(), Some(h));
+        assert_eq!(
+            extract_sha256_etag(&format!("W/\"{h}\"")).as_deref(),
+            Some(h)
+        );
+        assert_eq!(extract_sha256_etag("\"not-a-sha256\""), None);
+    }
 }

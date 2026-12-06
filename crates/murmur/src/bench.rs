@@ -1,8 +1,9 @@
 //! End-to-end throughput & latency benchmark suite (`murmur bench`).
 
+use crate::config::SAMPLE_RATE;
 use crate::engine::KokoroEngine;
 use crate::voices::VoiceManager;
-use anyhow::Result;
+use anyhow::{Result, bail};
 use std::time::Instant;
 
 pub fn run_bench(
@@ -11,6 +12,9 @@ pub fn run_bench(
     warmup: usize,
     iters: usize,
 ) -> Result<()> {
+    if iters == 0 {
+        bail!("--iters must be at least 1");
+    }
     let (_, pack) = voices.get("af_heart")?;
     let max_ps: String = "ðə kwˈɪk bɹˈWn fˈɑks ʤˈʌmps ˈOvɚ ðə lˈAzI dˈɔɡ. "
         .repeat(9)
@@ -33,7 +37,7 @@ pub fn run_bench(
     println!(
         "=== murmur bench ({}, {}, warmup={warmup}, iters={iters}) ===",
         engine.gpu_info.arch,
-        engine.quant_mode().name()
+        engine.weights.quant.name()
     );
     println!(
         "{:<18} {:>9} {:>9} {:>9} {:>9}",
@@ -57,7 +61,7 @@ pub fn run_bench(
         times.sort_by(|a, b| a.total_cmp(b));
         let p50 = times[times.len() / 2];
         let p95 = times[((times.len() * 95) / 100).min(times.len() - 1)];
-        let audio_s = audio_len as f64 / 24_000.0;
+        let audio_s = audio_len as f64 / SAMPLE_RATE as f64;
         let rtfx = audio_s / (p50 / 1000.0);
         println!("{label:<18} {p50:>9.2} {p95:>9.2} {audio_s:>9.2} {rtfx:>8.1}x");
     }
