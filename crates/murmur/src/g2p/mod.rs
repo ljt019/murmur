@@ -5,7 +5,7 @@
 pub mod normalize;
 
 use crate::config::MAX_PHONEMES;
-use loqui_g2p::{Dialect, G2p, OovFallback};
+use loqui_g2p::{Dialect, G2p, OovFallback, PhonemeToken as MToken};
 pub use normalize::{NormalizationOptions, normalize_text};
 use serde::Serialize;
 use std::sync::OnceLock;
@@ -15,13 +15,6 @@ pub struct WordTimestamp {
     pub word: String,
     pub start_time: f64,
     pub end_time: f64,
-}
-
-#[derive(Debug, Clone)]
-pub struct MToken {
-    pub text: String,
-    pub whitespace: bool,
-    pub phonemes: String,
 }
 
 #[derive(Debug, Clone)]
@@ -50,28 +43,6 @@ pub fn warmup(british: bool) {
     let _ = g2p_for_dialect(british);
 }
 
-/// Runs English text normalization + `loqui-g2p` (spaCy tokenizer, Penn Treebank POS tagger,
-/// Misaki gold/silver lexicons, inline `[word](/ipa/)` markup, and embedded neural OOV fallback).
-pub fn g2p_english(text: &str, british: bool, norm_opts: &NormalizationOptions) -> Vec<MToken> {
-    let cleaned = normalize_text(text, norm_opts);
-    if cleaned.is_empty() {
-        return Vec::new();
-    }
-    let g2p = g2p_for_dialect(british);
-    g2p.tokens(&cleaned)
-        .into_iter()
-        .map(|tk| {
-            // Apply Kokoro v1.0 IPA post-processing (idempotent if already mapped)
-            let phonemes = tk.phonemes.replace('ɾ', "T").replace('ʔ', "t");
-            MToken {
-                text: tk.text,
-                whitespace: tk.whitespace,
-                phonemes,
-            }
-        })
-        .collect()
-}
-
 fn join_tokens(tokens: &[MToken], field: impl Fn(&MToken) -> &str) -> String {
     let mut s = String::new();
     for t in tokens {
@@ -87,11 +58,7 @@ pub fn tokens_to_ps(tokens: &[MToken]) -> String {
     join_tokens(tokens, |t| &t.phonemes)
 }
 
-pub fn tokens_to_text(tokens: &[MToken]) -> String {
-    join_tokens(tokens, |t| &t.text)
-}
-
-fn waterfall_last(tokens: &[MToken], next_count: usize) -> usize {
+fn waterfall_last(tokens: &[MToken], next_count: usize, max_ph: usize) -> usize {
     const WATERFALL: [&str; 3] = ["!.?…", ":;", ",—"];
     const BUMPS: [&str; 2] = [")", "”"];
     for w in WATERFALL {
@@ -106,8 +73,7 @@ fn waterfall_last(tokens: &[MToken], next_count: usize) -> usize {
             if z < tokens.len() && BUMPS.contains(&tokens[z].phonemes.as_str()) {
                 z += 1;
             }
-            if next_count.saturating_sub(tokens_to_ps(&tokens[..z]).chars().count()) <= MAX_PHONEMES
-            {
+            if next_count.saturating_sub(tokens_to_ps(&tokens[..z]).chars().count()) <= max_ph {
                 return z;
             }
         }
@@ -115,28 +81,28 @@ fn waterfall_last(tokens: &[MToken], next_count: usize) -> usize {
     tokens.len()
 }
 
-/// Pushes a non-empty chunk while guaranteeing `phonemes.chars().count() <= MAX_PHONEMES` and
-/// keeping `tokens` aligned with `phonemes` (even if a single OOV token exceeds `MAX_PHONEMES`).
-fn push_chunk(chunks: &mut Vec<PhonemeChunk>, tokens: Vec<MToken>) {
+/// Pushes a non-empty chunk while guaranteeing `phonemes.chars().count() <= max_ph` and
+/// keeping `tokens` aligned with `phonemes` (even if a single OOV token exceeds `max_ph`).
+fn push_chunk(chunks: &mut Vec<PhonemeChunk>, tokens: Vec<MToken>, max_ph: usize) {
     let mut ps = tokens_to_ps(&tokens);
     if ps.is_empty() {
         return;
     }
-    let kept = if ps.chars().count() <= MAX_PHONEMES {
+    let kept = if ps.chars().count() <= max_ph {
         tokens
     } else {
-        // Trim tokens in lockstep with MAX_PHONEMES so timestamps remain aligned with audio.
+        // Trim tokens in lockstep with max_ph so timestamps remain aligned with audio.
         let mut kept = Vec::new();
         let mut used = 0usize;
         for mut t in tokens {
             let ph_len = t.phonemes.chars().count();
-            if used + ph_len <= MAX_PHONEMES {
+            if used + ph_len <= max_ph {
                 used += ph_len + usize::from(t.whitespace);
                 kept.push(t);
             } else {
                 if kept.is_empty() {
-                    // Single oversized token: clamp its own phonemes so the engine never receives >510.
-                    t.phonemes = t.phonemes.chars().take(MAX_PHONEMES).collect();
+                    // Single oversized token: clamp its own phonemes so the engine never exceeds cap.
+                    t.phonemes = t.phonemes.chars().take(max_ph).collect();
                     t.whitespace = false;
                     kept.push(t);
                 }
@@ -148,37 +114,50 @@ fn push_chunk(chunks: &mut Vec<PhonemeChunk>, tokens: Vec<MToken>) {
     };
     if !ps.is_empty() {
         chunks.push(PhonemeChunk {
-            graphemes: tokens_to_text(&kept),
+            graphemes: join_tokens(&kept, |t| &t.text),
             phonemes: ps,
             tokens: kept,
         });
     }
 }
 
-/// Splits a stream of `MToken`s into `<= 510`-phoneme chunks, preferring sentence/clause boundaries
-/// (mirroring `KPipeline.en_tokenize` and Kokoro-FastAPI's streaming chunk window).
+/// Splits English text into `<= MAX_PHONEMES` chunks, preferring sentence/clause boundaries.
 pub fn chunk_english_text(
     text: &str,
     british: bool,
     norm_opts: &NormalizationOptions,
 ) -> Vec<PhonemeChunk> {
+    chunk_english_text_capped(text, british, norm_opts, MAX_PHONEMES)
+}
+
+/// Splits English text into `<= max_ph` phoneme chunks (clamped to `1..=MAX_PHONEMES`), preferring
+/// sentence/clause boundaries (mirroring `KPipeline.en_tokenize` and Kokoro-FastAPI's window).
+pub fn chunk_english_text_capped(
+    text: &str,
+    british: bool,
+    norm_opts: &NormalizationOptions,
+    max_ph: usize,
+) -> Vec<PhonemeChunk> {
+    let max_ph = max_ph.clamp(1, MAX_PHONEMES);
+    let flush_at = 180.min(max_ph / 2).max(1);
+    let g2p = g2p_for_dialect(british);
     let mut chunks = Vec::new();
     for para in text.split('\n') {
         let para = para.trim();
         if para.is_empty() {
             continue;
         }
-        let tokens = g2p_english(para, british, norm_opts);
+        let tokens = g2p.tokens(&normalize_text(para, norm_opts));
         let mut tks: Vec<MToken> = Vec::new();
         let mut pcount = 0usize;
 
         for t in tokens {
             let next_len = t.phonemes.chars().count();
             let next_pcount = pcount + next_len;
-            if next_pcount > MAX_PHONEMES && !tks.is_empty() {
-                let z = waterfall_last(&tks, next_pcount);
+            if next_pcount > max_ph && !tks.is_empty() {
+                let z = waterfall_last(&tks, next_pcount, max_ph);
                 let head: Vec<MToken> = tks.drain(..z).collect();
-                push_chunk(&mut chunks, head);
+                push_chunk(&mut chunks, head, max_ph);
                 pcount = tokens_to_ps(&tks).chars().count();
             }
             pcount += next_len + usize::from(t.whitespace);
@@ -186,13 +165,13 @@ pub fn chunk_english_text(
             tks.push(t);
             // Flush at sentence boundaries once past ~180 phonemes for low streaming TTFB
             // (matches Kokoro-FastAPI's smart_split target window of 175..250 tokens).
-            if is_sentence_end && pcount >= 180 {
-                push_chunk(&mut chunks, std::mem::take(&mut tks));
+            if is_sentence_end && pcount >= flush_at {
+                push_chunk(&mut chunks, std::mem::take(&mut tks), max_ph);
                 pcount = 0;
             }
         }
         if !tks.is_empty() {
-            push_chunk(&mut chunks, tks);
+            push_chunk(&mut chunks, tks, max_ph);
         }
     }
     chunks
@@ -309,9 +288,51 @@ mod tests {
                 whitespace: true,
                 phonemes: "a".repeat(600),
             }],
+            MAX_PHONEMES,
         );
         assert_eq!(chunks.len(), 1);
         assert_eq!(chunks[0].phonemes.chars().count(), MAX_PHONEMES);
         assert_eq!(chunks[0].tokens[0].phonemes.chars().count(), MAX_PHONEMES);
+    }
+
+    #[test]
+    fn adversarial_inputs_never_panic_or_exceed_cap() {
+        let long_word = "supercalifragilistic".repeat(40);
+        let long_para = "Hello world, testing 1 2 3! ".repeat(60);
+        let inputs = [
+            "",
+            "   \n\t\n  ",
+            "!!!...???---",
+            "🔥🚀✨😀",
+            "日本語 مرحبا café naïve e\u{0301}",
+            "https://example.com/a_b-c?x=1&y=2. Email a+b@foo.bar.co! 0:00 25:99:99",
+            "$999,999,999.99B -€0.5M 99999999999999999999999999 1.2.3.4.5.6 10GB 1ms",
+            "MMXXVI SHOUTINGWORD (s) +1 (800) 555-0199 -- 10-20",
+            &long_word,
+            &long_para,
+        ];
+        let rich_opts = NormalizationOptions {
+            unit_normalization: true,
+            remove_emoji: true,
+            ..Default::default()
+        };
+        for opts in [&NormalizationOptions::default(), &rich_opts] {
+            for &cap in &[32usize, 180, MAX_PHONEMES] {
+                for &text in &inputs {
+                    for chunk in chunk_english_text_capped(text, false, opts, cap) {
+                        let n = chunk.phonemes.chars().count();
+                        assert!(
+                            n > 0 && n <= cap,
+                            "cap {cap} violated: got {n} for {text:?}"
+                        );
+                        let ts = join_timestamps(&chunk.tokens, &vec![2; n + 2]);
+                        for w in ts.windows(2) {
+                            assert!(w[0].start_time <= w[0].end_time);
+                            assert!(w[1].start_time >= w[0].start_time);
+                        }
+                    }
+                }
+            }
+        }
     }
 }

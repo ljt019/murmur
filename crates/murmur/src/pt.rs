@@ -24,16 +24,12 @@ fn decode_le<const N: usize>(bytes: &[u8], f: impl Fn([u8; N]) -> f32) -> Vec<f3
     bytes.as_chunks::<N>().0.iter().map(|&c| f(c)).collect()
 }
 
-fn f32_from_le_bytes(bytes: &[u8]) -> Vec<f32> {
-    decode_le::<4>(bytes, f32::from_le_bytes)
-}
-
 fn tensor_to_f32(t: &Tensor) -> Result<PtTensor> {
     let bytes = t
         .read()
         .with_context(|| format!("reading tensor {:?} ({:?})", t.name, t.dtype()))?;
     let data = match t.dtype() {
-        DType::F32 => f32_from_le_bytes(&bytes),
+        DType::F32 => decode_le(&bytes, f32::from_le_bytes),
         DType::F16 => decode_le::<2>(&bytes, |c| f16::from_le_bytes(c).to_f32()),
         DType::BF16 => decode_le::<2>(&bytes, |c| bf16::from_le_bytes(c).to_f32()),
         DType::F64 => decode_le::<8>(&bytes, |c| f64::from_le_bytes(c) as f32),
@@ -96,7 +92,7 @@ pub fn load_single_tensor(path: &Path) -> Result<PtTensor> {
             path.display()
         );
     }
-    let data = f32_from_le_bytes(&raw);
+    let data = decode_le(&raw, f32::from_le_bytes);
     let shape = if data.len() == 510 * 256 {
         vec![510, 1, 256]
     } else {
@@ -127,17 +123,13 @@ pub fn load_kokoro_checkpoint(path: &Path) -> Result<HashMap<String, PtTensor>> 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::resolve_model_dir;
+    use crate::config::find_existing_model_dir;
 
     #[test]
     fn loads_cached_kokoro_checkpoint_and_voice() {
-        let dir = if let Ok(d) = std::env::var("MURMUR_MODEL_DIR") {
-            std::path::PathBuf::from(d)
-        } else {
-            let Ok(d) = resolve_model_dir(None) else {
-                return;
-            };
-            d
+        let env_dir = std::env::var_os("MURMUR_MODEL_DIR").map(std::path::PathBuf::from);
+        let Some(dir) = find_existing_model_dir(env_dir.as_deref()) else {
+            return;
         };
         let voice_path = dir.join("voices/af_heart.pt");
         let ckpt_path = dir.join("kokoro-v1_0.pth");

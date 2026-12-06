@@ -1,7 +1,5 @@
 //! ROCm AMDGCN (`gfx1151` / RDNA 3.5 wave32) target primitives.
 
-#![allow(dead_code)]
-
 use core::arch::amdgpu;
 use core::intrinsics::gpu::{amdgpu_dispatch_ptr, gpu_launch_sized_workgroup_mem};
 use core::mem::transmute;
@@ -82,6 +80,25 @@ pub fn sync() {
     }
 }
 
+/// Self-resetting phase-flip grid barrier across `expected` co-resident workgroups
+/// (requires `hipModuleLaunchCooperativeKernel`; `barrier` starts at `0`).
+#[inline(always)]
+pub unsafe fn grid_sync(barrier: *mut u32, expected: u32) {
+    use core::sync::atomic::{AtomicU32, Ordering};
+    sync();
+    if tid() == 0 {
+        let nb = if bid_x() == 0 && bid_y() == 0 {
+            0x8000_0000u32.wrapping_sub(expected.wrapping_sub(1))
+        } else {
+            1u32
+        };
+        let b = unsafe { &*(barrier as *const AtomicU32) };
+        let old = b.fetch_add(nb, Ordering::Release);
+        while ((old ^ b.load(Ordering::Acquire)) & 0x8000_0000) == 0 {}
+    }
+    sync();
+}
+
 /// Launch-sized dynamic LDS base pointer (byte-addressed, `addrspace(3)`).
 #[inline(always)]
 pub fn dynamic_smem_u8() -> *mut u8 {
@@ -120,24 +137,30 @@ pub fn sqrtf(x: f32) -> f32 {
     unsafe { llvm_sqrt_f32(x) }
 }
 
+pub use libm::{atan2f, tanhf};
+
+/// Pure f32 degree-9 minimax `sin(x)` on `[-pi, pi]` (< 2 ULP, avoids `libm::sinf`'s f64 path).
 #[inline(always)]
 pub fn sinf(x: f32) -> f32 {
-    libm::sinf(x)
-}
-
-#[inline(always)]
-pub fn atan2f(y: f32, x: f32) -> f32 {
-    libm::atan2f(y, x)
+    const PI: f32 = core::f32::consts::PI;
+    const HALF_PI: f32 = core::f32::consts::FRAC_PI_2;
+    let u = if x > HALF_PI {
+        PI - x
+    } else if x < -HALF_PI {
+        -PI - x
+    } else {
+        x
+    };
+    let u2 = u * u;
+    let p = 2.752_556_2e-6f32 * u2 - 1.984_087_4e-4;
+    let p = p * u2 + 8.333_331e-3;
+    let p = p * u2 - 1.666_666_7e-1;
+    u + (u * u2) * p
 }
 
 #[inline(always)]
 pub fn expf(x: f32) -> f32 {
     unsafe { llvm_exp2_f32(x * core::f32::consts::LOG2_E) }
-}
-
-#[inline(always)]
-pub fn tanhf(x: f32) -> f32 {
-    libm::tanhf(x)
 }
 
 #[inline(always)]

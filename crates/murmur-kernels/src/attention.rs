@@ -7,7 +7,7 @@
 //! Each warp (`32` threads) computes one full `(qi, head)` output row using `2` elements per lane
 //! (`d0 = lane`, `d1 = lane + 32`), eliminating all `__syncthreads()` barriers and shared memory.
 
-use crate::common::{bid_x, bid_y, expf, fmaxf, tid, warp_sum};
+use crate::common::{bid_x, bid_y, expf, tid, warp_sum};
 
 // Grid: `(L.div_ceil(4), 12)`, Block: `(128,)` (4 warps per block = 4 query positions per block).
 gpu_kernel! {
@@ -16,9 +16,11 @@ gpu_kernel! {
         q: *const f32,
         k: *const f32,
         v: *const f32,
+        q_bias: *const f32,
+        k_bias: *const f32,
+        v_bias: *const f32,
         out: *mut f32,
         seq_len: i32,
-        hidden: i32,
     ) {
         let t = tid();
         let lane = t & 31;
@@ -30,10 +32,13 @@ gpu_kernel! {
         let h = bid_y(); // 0..12
         let col0 = (h * 64 + lane) as usize;
         let col1 = col0 + 32;
-        let hid = hidden as usize;
-        let q_row = (qi as usize) * hid;
-        let qv0 = unsafe { *q.add(q_row + col0) };
-        let qv1 = unsafe { *q.add(q_row + col1) };
+        let q_row = (qi as usize) * 768;
+        let qv0 = unsafe { *q.add(q_row + col0) + *q_bias.add(col0) };
+        let qv1 = unsafe { *q.add(q_row + col1) + *q_bias.add(col1) };
+        let kb0 = unsafe { *k_bias.add(col0) };
+        let kb1 = unsafe { *k_bias.add(col1) };
+        let vb0 = unsafe { *v_bias.add(col0) };
+        let vb1 = unsafe { *v_bias.add(col1) };
         let scale = 0.125f32; // 1 / sqrt(64)
 
         let mut m = -f32::MAX;
@@ -43,16 +48,16 @@ gpu_kernel! {
 
         let mut ki = 0;
         while ki < seq_len {
-            let k_row = (ki as usize) * hid;
-            let kv0 = unsafe { *k.add(k_row + col0) };
-            let kv1 = unsafe { *k.add(k_row + col1) };
+            let k_row = (ki as usize) * 768;
+            let kv0 = unsafe { *k.add(k_row + col0) } + kb0;
+            let kv1 = unsafe { *k.add(k_row + col1) } + kb1;
             let score = warp_sum(qv0 * kv0 + qv1 * kv1) * scale;
 
-            let m_new = fmaxf(m, score);
+            let m_new = m.max(score);
             let alpha = expf(m - m_new);
             let p = expf(score - m_new);
-            let vv0 = unsafe { *v.add(k_row + col0) };
-            let vv1 = unsafe { *v.add(k_row + col1) };
+            let vv0 = unsafe { *v.add(k_row + col0) } + vb0;
+            let vv1 = unsafe { *v.add(k_row + col1) } + vb1;
             acc0 = acc0 * alpha + p * vv0;
             acc1 = acc1 * alpha + p * vv1;
             l = l * alpha + p;

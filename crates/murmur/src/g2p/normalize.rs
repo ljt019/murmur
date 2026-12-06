@@ -66,10 +66,8 @@ static DASH_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\s?-{2,}\s?").un
 static CAPS_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b([A-Z]{6,})\b").unwrap());
 static WS_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"[ \t]{2,}").unwrap());
 
-fn is_roman_numeral(s: &str) -> bool {
-    !s.is_empty()
-        && s.bytes()
-            .all(|b| matches!(b, b'I' | b'V' | b'X' | b'L' | b'C' | b'D' | b'M'))
+fn replace_re(s: &mut String, re: &Regex, rep: impl regex::Replacer) {
+    *s = re.replace_all(s, rep).into_owned();
 }
 
 pub fn normalize_text(text: &str, opts: &NormalizationOptions) -> String {
@@ -91,42 +89,34 @@ pub fn normalize_text(text: &str, opts: &NormalizationOptions) -> String {
     s = s.replace('\u{00a0}', " ");
 
     if opts.email_normalization {
-        s = EMAIL_RE
-            .replace_all(&s, |caps: &regex::Captures| {
-                let user = &caps[1];
-                let dom = caps[2].replace('.', " dot ");
-                format!("{user} at {dom}")
-            })
-            .into_owned();
+        replace_re(&mut s, &EMAIL_RE, |caps: &regex::Captures| {
+            let user = &caps[1];
+            let dom = caps[2].replace('.', " dot ");
+            format!("{user} at {dom}")
+        });
     }
 
     if opts.url_normalization {
-        s = URL_RE
-            .replace_all(&s, |caps: &regex::Captures| {
-                let proto = caps[1].to_ascii_lowercase();
-                let prefix = if proto.starts_with("https") {
-                    "https "
-                } else if proto.starts_with("http") {
-                    "http "
-                } else {
-                    "www "
-                };
-                // Preserve sentence-ending punctuation attached to a URL (e.g. "https://x.com.")
-                let raw = &caps[2];
-                let trimmed = raw.trim_end_matches(['.', ',', '!', '?', ';', ')', ']']);
-                let trailing = &raw[trimmed.len()..];
-                let rest = trimmed
-                    .replace('.', " dot ")
-                    .replace('/', " slash ")
-                    .replace('-', " dash ")
-                    .replace('_', " underscore ")
-                    .replace(':', " colon ")
-                    .replace('?', " question mark ")
-                    .replace('=', " equals ")
-                    .replace('&', " and ");
-                format!("{prefix}{rest}{trailing}")
-            })
-            .into_owned();
+        replace_re(&mut s, &URL_RE, |caps: &regex::Captures| {
+            let prefix = caps[1]
+                .to_ascii_lowercase()
+                .replace("://", " ")
+                .replace('.', " ");
+            // Preserve sentence-ending punctuation attached to a URL (e.g. "https://x.com.")
+            let raw = &caps[2];
+            let trimmed = raw.trim_end_matches(['.', ',', '!', '?', ';', ')', ']']);
+            let trailing = &raw[trimmed.len()..];
+            let rest = trimmed
+                .replace('.', " dot ")
+                .replace('/', " slash ")
+                .replace('-', " dash ")
+                .replace('_', " underscore ")
+                .replace(':', " colon ")
+                .replace('?', " question mark ")
+                .replace('=', " equals ")
+                .replace('&', " and ");
+            format!("{prefix}{rest}{trailing}")
+        });
     }
 
     if opts.optional_pluralization_normalization {
@@ -134,136 +124,123 @@ pub fn normalize_text(text: &str, opts: &NormalizationOptions) -> String {
     }
 
     if opts.phone_normalization {
-        s = PHONE_RE
-            .replace_all(&s, |caps: &regex::Captures| {
-                let mut groups = Vec::new();
-                for i in 1..=4 {
-                    if let Some(m) = caps.get(i) {
-                        let digits: Vec<String> = m
-                            .as_str()
-                            .chars()
-                            .filter_map(|c| c.to_digit(10).map(|d| cardinal(d as u64)))
-                            .collect();
-                        groups.push(digits.join(" "));
-                    }
+        replace_re(&mut s, &PHONE_RE, |caps: &regex::Captures| {
+            let mut groups = Vec::new();
+            for i in 1..=4 {
+                if let Some(m) = caps.get(i) {
+                    let digits: Vec<String> = m
+                        .as_str()
+                        .chars()
+                        .filter_map(|c| c.to_digit(10).map(|d| cardinal(d as u64)))
+                        .collect();
+                    groups.push(digits.join(" "));
                 }
-                groups.join(", ")
-            })
-            .into_owned();
+            }
+            groups.join(", ")
+        });
     }
 
     // Titles (Dr., Mr., Mrs., Ms.)
-    s = DR_RE.replace_all(&s, "Doctor $1").into_owned();
-    s = MR_RE.replace_all(&s, "Mister ").into_owned();
-    s = MRS_RE.replace_all(&s, "Missus ").into_owned();
-    s = MS_RE.replace_all(&s, "Miss ").into_owned();
+    replace_re(&mut s, &DR_RE, "Doctor $1");
+    replace_re(&mut s, &MR_RE, "Mister ");
+    replace_re(&mut s, &MRS_RE, "Missus ");
+    replace_re(&mut s, &MS_RE, "Miss ");
 
     // Times like 3:05 pm, 12:30, 9:00
-    s = TIME_RE
-        .replace_all(&s, |caps: &regex::Captures| {
-            let h: u64 = caps[1].parse().unwrap_or(0);
-            let m: u64 = caps[2].parse().unwrap_or(0);
-            let mut parts = vec![cardinal(h)];
-            if m > 0 && m < 10 {
-                parts.push(format!("oh {}", cardinal(m)));
-            } else if m >= 10 {
-                parts.push(cardinal(m));
-            } else if caps.get(3).is_none() && caps.get(4).is_none() {
-                parts.push("o'clock".to_string());
-            }
-            if let Some(sec_m) = caps.get(3) {
-                let sec: u64 = sec_m.as_str().parse().unwrap_or(0);
-                let sw = if sec == 1 { "second" } else { "seconds" };
-                parts.push(format!("and {} {sw}", cardinal(sec)));
-            }
-            if let Some(ampm) = caps.get(4) {
-                parts.push(ampm.as_str().to_ascii_uppercase());
-            }
-            parts.join(" ")
-        })
-        .into_owned();
+    replace_re(&mut s, &TIME_RE, |caps: &regex::Captures| {
+        let h: u64 = caps[1].parse().unwrap_or(0);
+        let m: u64 = caps[2].parse().unwrap_or(0);
+        let mut parts = vec![cardinal(h)];
+        if m > 0 && m < 10 {
+            parts.push(format!("oh {}", cardinal(m)));
+        } else if m >= 10 {
+            parts.push(cardinal(m));
+        } else if caps.get(3).is_none() && caps.get(4).is_none() {
+            parts.push("o'clock".to_string());
+        }
+        if let Some(sec_m) = caps.get(3) {
+            let sec: u64 = sec_m.as_str().parse().unwrap_or(0);
+            let sw = if sec == 1 { "second" } else { "seconds" };
+            parts.push(format!("and {} {sw}", cardinal(sec)));
+        }
+        if let Some(ampm) = caps.get(4) {
+            parts.push(ampm.as_str().to_ascii_uppercase());
+        }
+        parts.join(" ")
+    });
 
     // Version numbers (e.g. 2.0.1)
-    s = VER_RE
-        .replace_all(&s, |caps: &regex::Captures| {
-            caps[1]
-                .split('.')
-                .map(|p| {
-                    p.parse::<u64>()
-                        .map(cardinal)
-                        .unwrap_or_else(|_| p.to_string())
-                })
-                .collect::<Vec<_>>()
-                .join(" point ")
-        })
-        .into_owned();
+    replace_re(&mut s, &VER_RE, |caps: &regex::Captures| {
+        caps[1]
+            .split('.')
+            .map(|p| {
+                p.parse::<u64>()
+                    .map(cardinal)
+                    .unwrap_or_else(|_| p.to_string())
+            })
+            .collect::<Vec<_>>()
+            .join(" point ")
+    });
 
     // Currency multipliers ($100k, €5.5M, £2B); plain currencies ($19.99, £5) are handled by loqui-g2p.
-    s = MONEY_MULT_RE
-        .replace_all(&s, |caps: &regex::Captures| {
-            let sign = if caps[1].is_empty() { "" } else { "minus " };
-            let unit = match &caps[2] {
-                "$" => "dollars",
-                "£" => "pounds",
-                "€" => "euros",
-                _ => "dollars",
-            };
-            let scale = match caps[4].to_ascii_lowercase().as_str() {
-                "k" => "thousand",
-                "m" => "million",
-                "b" => "billion",
-                _ => "",
-            };
-            format!("{sign}{} {scale} {unit}", &caps[3])
-        })
-        .into_owned();
+    replace_re(&mut s, &MONEY_MULT_RE, |caps: &regex::Captures| {
+        let sign = if caps[1].is_empty() { "" } else { "minus " };
+        let unit = match &caps[2] {
+            "£" => "pounds",
+            "€" => "euros",
+            _ => "dollars",
+        };
+        let scale = match caps[4].to_ascii_lowercase().as_str() {
+            "k" => "thousand",
+            "m" => "million",
+            "b" => "billion",
+            _ => "",
+        };
+        format!("{sign}{} {scale} {unit}", &caps[3])
+    });
 
     // Optional unit normalization (e.g. 10KB -> 10 kilobytes, 5ms -> 5 milliseconds)
     if opts.unit_normalization {
-        s = UNIT_RE
-            .replace_all(&s, |caps: &regex::Captures| {
-                let num = &caps[1];
-                let (base, pluralizes) = match &caps[2] {
-                    "GB" => ("gigabyte", true),
-                    "MB" => ("megabyte", true),
-                    "KB" => ("kilobyte", true),
-                    "TB" => ("terabyte", true),
-                    "GHz" => ("gigahertz", false),
-                    "MHz" => ("megahertz", false),
-                    "kHz" => ("kilohertz", false),
-                    "Hz" => ("hertz", false),
-                    "ms" => ("millisecond", true),
-                    "km" => ("kilometer", true),
-                    "cm" => ("centimeter", true),
-                    "mm" => ("millimeter", true),
-                    "kg" => ("kilogram", true),
-                    "mg" => ("milligram", true),
-                    "mph" => ("miles per hour", false),
-                    "kph" => ("kilometers per hour", false),
-                    other => (other, false),
-                };
-                let suffix = if pluralizes && num != "1" { "s" } else { "" };
-                format!("{num} {base}{suffix}")
-            })
-            .into_owned();
+        replace_re(&mut s, &UNIT_RE, |caps: &regex::Captures| {
+            let num = &caps[1];
+            let (base, pluralizes) = match &caps[2] {
+                "GB" => ("gigabyte", true),
+                "MB" => ("megabyte", true),
+                "KB" => ("kilobyte", true),
+                "TB" => ("terabyte", true),
+                "GHz" => ("gigahertz", false),
+                "MHz" => ("megahertz", false),
+                "kHz" => ("kilohertz", false),
+                "Hz" => ("hertz", false),
+                "ms" => ("millisecond", true),
+                "km" => ("kilometer", true),
+                "cm" => ("centimeter", true),
+                "mm" => ("millimeter", true),
+                "kg" => ("kilogram", true),
+                "mg" => ("milligram", true),
+                "mph" => ("miles per hour", false),
+                "kph" => ("kilometers per hour", false),
+                other => (other, false),
+            };
+            let suffix = if pluralizes && num != "1" { "s" } else { "" };
+            format!("{num} {base}{suffix}")
+        });
     }
 
     // Numeric ranges (10-20 -> 10 to 20) & double hyphens -> em dash
-    s = RANGE_RE.replace_all(&s, "$1 to $2").into_owned();
-    s = DASH_RE.replace_all(&s, " — ").into_owned();
+    replace_re(&mut s, &RANGE_RE, "$1 to $2");
+    replace_re(&mut s, &DASH_RE, " — ");
 
     // Long ALL-CAPS words (>= 6 letters, not Roman numerals) -> lowercase so they are spoken as words
     if opts.caps_normalization {
-        s = CAPS_RE
-            .replace_all(&s, |caps: &regex::Captures| {
-                let w = &caps[1];
-                if is_roman_numeral(w) {
-                    w.to_string()
-                } else {
-                    w.to_ascii_lowercase()
-                }
-            })
-            .into_owned();
+        replace_re(&mut s, &CAPS_RE, |caps: &regex::Captures| {
+            let w = &caps[1];
+            if w.bytes().all(|b| b"IVXLCDM".contains(&b)) {
+                w.to_string()
+            } else {
+                w.to_ascii_lowercase()
+            }
+        });
     }
 
     if opts.replace_remaining_symbols {

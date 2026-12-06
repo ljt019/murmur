@@ -37,7 +37,7 @@ pub fn run_bench(
     println!(
         "=== murmur bench ({}, {}, warmup={warmup}, iters={iters}) ===",
         engine.gpu_info.arch,
-        engine.quant_mode().name()
+        engine.weights.quant.name()
     );
     println!(
         "{:<18} {:>9} {:>9} {:>9} {:>9}",

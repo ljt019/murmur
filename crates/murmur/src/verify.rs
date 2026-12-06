@@ -10,6 +10,7 @@ use crate::voices::VoiceManager;
 use crate::weights::QuantMode;
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 
@@ -21,26 +22,13 @@ struct StageSummary {
 }
 
 #[derive(Deserialize)]
-struct OracleStages {
-    bert_dur: StageSummary,
-    d_en: StageSummary,
-    d: StageSummary,
-    #[serde(rename = "F0_pred")]
-    f0_pred: StageSummary,
-    #[serde(rename = "N_pred")]
-    n_pred: StageSummary,
-    t_en: StageSummary,
-    audio: StageSummary,
-}
-
-#[derive(Deserialize)]
 struct OracleCase {
     name: String,
     voice: String,
     speed: f32,
     phonemes: String,
     pred_dur: Vec<i32>,
-    stages: OracleStages,
+    stages: HashMap<String, StageSummary>,
     audio_len: usize,
     audio_f32: Vec<f32>, // subsampled every 16 samples
 }
@@ -62,14 +50,8 @@ fn pearson_and_snr(got: &[f32], expected: &[f32]) -> (f64, f64, f32) {
     if n == 0 {
         return (0.0, 0.0, 0.0);
     }
-    let mut sum_x = 0.0f64;
-    let mut sum_y = 0.0f64;
-    for i in 0..n {
-        sum_x += got[i] as f64;
-        sum_y += expected[i] as f64;
-    }
-    let mx = sum_x / n as f64;
-    let my = sum_y / n as f64;
+    let mx = got[..n].iter().map(|&x| x as f64).sum::<f64>() / n as f64;
+    let my = expected[..n].iter().map(|&y| y as f64).sum::<f64>() / n as f64;
     let mut num = 0.0f64;
     let mut dx2 = 0.0f64;
     let mut dy2 = 0.0f64;
@@ -107,7 +89,7 @@ pub fn run_verify(
     println!(
         "=== murmur verify ({}, {}) ===",
         engine.gpu_info.arch,
-        engine.quant_mode().name()
+        engine.weights.quant.name()
     );
 
     // 1. Determinism check (exact 0.000e0 drift across repeated runs)
@@ -124,10 +106,9 @@ pub fn run_verify(
         .map(|(a, b)| (a - b).abs())
         .fold(0.0f32, f32::max);
     println!(
-        "[PASS] determinism: {} samples ({:.2}s), max_drift = {:.3e}",
+        "[PASS] determinism: {} samples ({:.2}s), max_drift = {max_drift:.3e}",
         run1.audio.len(),
         run1.audio.len() as f64 / SAMPLE_RATE as f64,
-        max_drift
     );
     if max_drift > 0.0 {
         bail!("determinism failed: max_drift = {max_drift}");
@@ -153,9 +134,8 @@ pub fn run_verify(
         prev_start = w.start_time;
     }
     println!(
-        "[PASS] G2P + timestamps: {} words over {:.2}s (first={:?} {:.2}..{:.2}s, last={:?} {:.2}..{:.2}s)",
+        "[PASS] G2P + timestamps: {} words over {audio_dur:.2}s (first={:?} {:.2}..{:.2}s, last={:?} {:.2}..{:.2}s)",
         ts.len(),
-        audio_dur,
         ts.first().unwrap().word,
         ts.first().unwrap().start_time,
         ts.first().unwrap().end_time,
@@ -174,7 +154,7 @@ pub fn run_verify(
             oracle.cases.len()
         );
 
-        let (min_corr, min_snr) = match engine.quant_mode() {
+        let (min_corr, min_snr) = match engine.weights.quant {
             QuantMode::Fp32 => (0.9998, 35.0),
             QuantMode::Bf16 => (0.999, 30.0),
             QuantMode::Int8 => (0.995, 20.0),
@@ -184,48 +164,39 @@ pub fn run_verify(
             let (_, vpack) = voices.get(&case.voice)?;
             let rs = vpack.style_for_len(case.phonemes.chars().count());
             let out = engine.forward_phonemes(&case.phonemes, rs, case.speed, true, true)?;
-            let trace = out.trace.as_ref().unwrap();
-
             let dur_exact = out.pred_dur == case.pred_dur;
             let got_sub: Vec<f32> = out.audio.iter().step_by(16).copied().collect();
             let (corr, snr, max_abs) = pearson_and_snr(&got_sub, &case.audio_f32);
 
-            let check_stage = |name: &str, v: &[f32], s: &StageSummary| {
-                let got_l2 = l2_norm(v);
-                let rel = (got_l2 - s.l2).abs() / s.l2.max(1e-9);
-                println!(
-                    "    stage {:8}: shape={:?} l2={:.4} (ref {:.4}, rel={:.2e}) head0={:.4} (ref {:.4})",
-                    name,
-                    s.shape,
-                    got_l2,
-                    s.l2,
-                    rel,
-                    v.first().copied().unwrap_or(0.0),
-                    s.head.first().copied().unwrap_or(0.0)
-                );
-            };
             println!(
-                "  case {:16} dur_match={} len={} (ref {}) corr={:.6} snr={:.2} dB max_abs={:.4e}",
+                "  case {:16} dur_match={dur_exact} len={} (ref {}) corr={corr:.6} snr={snr:.2} dB max_abs={max_abs:.4e}",
                 case.name,
-                dur_exact,
                 out.audio.len(),
                 case.audio_len,
-                corr,
-                snr,
-                max_abs
             );
-            check_stage("bert_dur", &trace.bert_dur, &case.stages.bert_dur);
-            check_stage("d_en", &trace.d_en, &case.stages.d_en);
-            check_stage("d", &trace.d, &case.stages.d);
-            check_stage("F0_pred", &trace.f0_pred, &case.stages.f0_pred);
-            check_stage("N_pred", &trace.n_pred, &case.stages.n_pred);
-            check_stage("t_en", &trace.t_en, &case.stages.t_en);
-            check_stage("audio", &out.audio, &case.stages.audio);
+            for (name, v) in out
+                .trace
+                .iter()
+                .map(|(n, v)| (*n, v.as_slice()))
+                .chain(std::iter::once(("audio", out.audio.as_slice())))
+            {
+                if let Some(s) = case.stages.get(name) {
+                    let got_l2 = l2_norm(v);
+                    let rel = (got_l2 - s.l2).abs() / s.l2.max(1e-9);
+                    println!(
+                        "    stage {name:8}: shape={:?} l2={got_l2:.4} (ref {:.4}, rel={rel:.2e}) head0={:.4} (ref {:.4})",
+                        s.shape,
+                        s.l2,
+                        v.first().copied().unwrap_or(0.0),
+                        s.head.first().copied().unwrap_or(0.0)
+                    );
+                }
+            }
 
             if !dur_exact {
                 bail!(
                     "{} pred_dur mismatch on {}: got {:?} vs ref {:?}",
-                    engine.quant_mode().name(),
+                    engine.weights.quant.name(),
                     case.name,
                     out.pred_dur,
                     case.pred_dur

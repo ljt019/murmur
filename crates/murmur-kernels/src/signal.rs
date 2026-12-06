@@ -120,7 +120,7 @@ gpu_kernel! {
 
 // Fused SineGen upsample (`scale = 300`, linear align_corners=False) + harmonic synth +
 // optional Gaussian noise + `l_linear(9 -> 1)` + `tanh` -> `har_source: [t_audio]`.
-// When `seed == 0`, runs deterministically with zero noise (matching the verification oracle).
+// Deterministic verification uses `seed = 42` (matching `scripts/ref_oracle.py`); `seed == 0` omits noise.
 // Grid: `(t_audio.div_ceil(256),)`, Block: `(256,)`.
 gpu_kernel! {
     launch_bounds(256);
@@ -138,10 +138,8 @@ gpu_kernel! {
         if t >= t_audio {
             return;
         }
-        // Nearest-neighbor upsampled f0 (scale = 300)
-        let f0_idx = t / 300;
-        let f0_idx_c = if f0_idx < f0_len { f0_idx } else { f0_len - 1 };
-        let f0_val = unsafe { *f0.add(f0_idx_c as usize) };
+        // Nearest-neighbor upsampled f0 (scale = 300; t < 300 * f0_len)
+        let f0_val = unsafe { *f0.add((t / 300) as usize) };
         let uv = if f0_val > 10.0 { 1.0f32 } else { 0.0f32 };
         let noise_amp = uv * 0.003 + (1.0 - uv) * (0.1 / 3.0);
 
@@ -164,10 +162,8 @@ gpu_kernel! {
             let p0 = unsafe { *phase_low.add((i0 as usize) * 9 + h) };
             let p1 = unsafe { *phase_low.add((i1 as usize) * 9 + h) };
             let ph = w0 * p0 + w1 * p1;
-            let mut s = libm::sinf(ph) * 0.1 * uv;
-            if seed != 0 {
-                s += noise_amp * gaussian_sample(seed as u32, t as u32, h as u32);
-            }
+            let s = libm::sinf(ph) * 0.1 * uv
+                + noise_amp * gaussian_sample(seed as u32, t as u32, h as u32);
             sum += s * unsafe { *l_weight.add(h) };
             h += 1;
         }
@@ -204,12 +200,6 @@ gpu_kernel! {
             if idx >= t_audio {
                 idx = 2 * (t_audio - 1) - idx;
             }
-            // Clamp safeguard for degenerate tiny lengths
-            if idx < 0 {
-                idx = 0;
-            } else if idx >= t_audio {
-                idx = t_audio - 1;
-            }
             let sample = unsafe { *x.add(idx as usize) } * HANN_20[n as usize];
             let j = ((k * n) % 20) as usize;
             re += sample * COS_20[j];
@@ -232,9 +222,32 @@ gpu_kernel! {
     }
 }
 
-// Fused `exp(spec)` + `sin(phase)` + Inverse STFT (`n_fft = 20, hop = 5, win = 20`, periodic Hann,
-// `center = True` trim 10 on each side). Output-stationary: zero atomics!
-// Input `post_out: [n_frames, 22]`. Output `audio: [t_audio]` where `t_audio = (n_frames - 1) * 5`.
+// Precomputes per-frame real/imag iSTFT Fourier coefficients in-place on `post_out: [n_frames, 22]`:
+//   re[k] = exp(post[k]) * cos(sin(post[11 + k])), im[k] = exp(post[k]) * sin(sin(post[11 + k])).
+// Amortizes the `exp`/`sin`/`cos` work 20x across the 20 output samples sharing each frame.
+// Grid: `((n_frames * 11).div_ceil(256),)`, Block: `(256,)`.
+gpu_kernel! {
+    launch_bounds(256);
+    pub unsafe fn istft_prep_20(post_out: *mut f32, n_frames: i32) {
+        let idx = bid_x() * ntid() + tid();
+        if idx >= n_frames * 11 {
+            return;
+        }
+        let m = (idx / 11) as usize;
+        let k = (idx % 11) as usize;
+        let base = m * 22;
+        let s = libm::expf(unsafe { *post_out.add(base + k) });
+        let p = libm::sinf(unsafe { *post_out.add(base + 11 + k) });
+        unsafe {
+            *post_out.add(base + k) = s * libm::cosf(p);
+            *post_out.add(base + 11 + k) = s * libm::sinf(p);
+        }
+    }
+}
+
+// Inverse STFT (`n_fft = 20, hop = 5, win = 20`, periodic Hann, `center = True` trim 10 on each side).
+// Output-stationary: zero atomics! Expects `post_out: [n_frames, 22]` precomputed by `istft_prep_20`.
+// Output `audio: [t_audio]` where `t_audio = (n_frames - 1) * 5`.
 // Grid: `(t_audio.div_ceil(256),)`, Block: `(256,)`.
 gpu_kernel! {
     launch_bounds(256);
@@ -264,25 +277,15 @@ gpu_kernel! {
             let w = HANN_20[n as usize];
             let base = (m as usize) * 22;
 
-            // Exact real iDFT of X[k] = exp(post[k]) * exp(i * sin(post[11 + k]))
-            // y[n] = (1/20) * (spec[0]*cos(ph[0]) + spec[10]*cos(ph[10] + pi*n)
-            //                  + 2 * sum_{k=1..9} spec[k]*cos(ph[k] + 2*pi*k*n/20))
-            let s0 = libm::expf(unsafe { *post_out.add(base) });
-            let p0 = libm::sinf(unsafe { *post_out.add(base + 11) });
-            let mut y = s0 * libm::cosf(p0);
-
-            let s10 = libm::expf(unsafe { *post_out.add(base + 10) });
-            let p10 = libm::sinf(unsafe { *post_out.add(base + 21) });
             let nyq_sign = if (n & 1) == 0 { 1.0f32 } else { -1.0f32 };
-            y += s10 * libm::cosf(p10) * nyq_sign;
+            let mut y = unsafe { *post_out.add(base) + *post_out.add(base + 10) * nyq_sign };
 
             let mut k = 1usize;
             while k < 10 {
-                let sk = libm::expf(unsafe { *post_out.add(base + k) });
-                let pk = libm::sinf(unsafe { *post_out.add(base + 11 + k) });
+                let re = unsafe { *post_out.add(base + k) };
+                let im = unsafe { *post_out.add(base + 11 + k) };
                 let j = ((k as i32 * n) % 20) as usize;
-                // cos(pk + theta) = cos(pk)*cos(theta) - sin(pk)*sin(theta)
-                y += 2.0 * sk * (libm::cosf(pk) * COS_20[j] - libm::sinf(pk) * SIN_20[j]);
+                y += 2.0 * (re * COS_20[j] - im * SIN_20[j]);
                 k += 1;
             }
             y *= 1.0 / 20.0;

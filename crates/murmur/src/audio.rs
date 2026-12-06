@@ -49,26 +49,23 @@ impl AudioFormat {
             })
     }
 
-    pub fn content_type(self) -> &'static str {
+    fn meta(self) -> (&'static str, &'static str) {
         match self {
-            AudioFormat::Mp3 => "audio/mpeg",
-            AudioFormat::Opus => "audio/ogg",
-            AudioFormat::Aac => "audio/aac",
-            AudioFormat::Wav => "audio/wav",
-            AudioFormat::Pcm => "audio/pcm",
-            AudioFormat::Flac => "audio/flac",
+            AudioFormat::Mp3 => ("audio/mpeg", "mp3"),
+            AudioFormat::Opus => ("audio/ogg", "opus"),
+            AudioFormat::Aac => ("audio/aac", "aac"),
+            AudioFormat::Wav => ("audio/wav", "wav"),
+            AudioFormat::Pcm => ("audio/pcm", "pcm"),
+            AudioFormat::Flac => ("audio/flac", "flac"),
         }
     }
 
+    pub fn content_type(self) -> &'static str {
+        self.meta().0
+    }
+
     pub fn extension(self) -> &'static str {
-        match self {
-            AudioFormat::Mp3 => "mp3",
-            AudioFormat::Opus => "opus",
-            AudioFormat::Aac => "aac",
-            AudioFormat::Wav => "wav",
-            AudioFormat::Pcm => "pcm",
-            AudioFormat::Flac => "flac",
-        }
+        self.meta().1
     }
 }
 
@@ -87,11 +84,8 @@ pub fn trim_silence_and_adjust_timestamps(
     chunk_text: &str,
     speed: f32,
     is_last_chunk: bool,
-    timestamps: Option<&mut [WordTimestamp]>,
+    timestamps: &mut [WordTimestamp],
 ) -> Vec<i16> {
-    if pcm.is_empty() {
-        return Vec::new();
-    }
     let samples_to_pad_start = (50 * SAMPLE_RATE / 1000) as usize; // 50 ms
     let pad_mult: f32 = match chunk_text.trim().chars().last() {
         Some('.' | '!' | '?') => 1.5,
@@ -118,12 +112,10 @@ pub fn trim_silence_and_adjust_timestamps(
     if start >= end {
         return pcm.to_vec();
     }
-    if let Some(timestamps) = timestamps {
-        let shift_s = start as f64 / SAMPLE_RATE as f64;
-        for ts in timestamps.iter_mut() {
-            ts.start_time = (ts.start_time - shift_s).max(0.0);
-            ts.end_time = (ts.end_time - shift_s).max(ts.start_time);
-        }
+    let shift_s = start as f64 / SAMPLE_RATE as f64;
+    for ts in timestamps {
+        ts.start_time = (ts.start_time - shift_s).max(0.0);
+        ts.end_time = (ts.end_time - shift_s).max(ts.start_time);
     }
     pcm[start..end].to_vec()
 }
@@ -147,13 +139,8 @@ pub fn postprocess_chunk(
         Vec::new()
     };
     let pcm = f32_to_i16(audio, volume_multiplier);
-    let trimmed = trim_silence_and_adjust_timestamps(
-        &pcm,
-        &chunk.graphemes,
-        speed,
-        is_last,
-        want_ts.then_some(ts.as_mut_slice()),
-    );
+    let trimmed =
+        trim_silence_and_adjust_timestamps(&pcm, &chunk.graphemes, speed, is_last, &mut ts);
     if want_ts {
         for w in &mut ts {
             w.start_time = ((w.start_time + *offset_s) * 1000.0).round() / 1000.0;
@@ -185,26 +172,7 @@ pub fn wav_header(data_bytes: Option<u32>) -> [u8; 44] {
 }
 
 pub fn encode_pcm_bytes(pcm: &[i16]) -> Vec<u8> {
-    #[cfg(target_endian = "little")]
-    {
-        bytemuck::cast_slice::<i16, u8>(pcm).to_vec()
-    }
-    #[cfg(not(target_endian = "little"))]
-    {
-        let mut out = Vec::with_capacity(pcm.len() * 2);
-        for &s in pcm {
-            out.extend_from_slice(&s.to_le_bytes());
-        }
-        out
-    }
-}
-
-pub fn encode_wav(pcm: &[i16]) -> Vec<u8> {
-    let data_bytes = (pcm.len() * 2) as u32;
-    let mut out = Vec::with_capacity(44 + data_bytes as usize);
-    out.extend_from_slice(&wav_header(Some(data_bytes)));
-    out.extend_from_slice(&encode_pcm_bytes(pcm));
-    out
+    bytemuck::cast_slice::<i16, u8>(pcm).to_vec()
 }
 
 pub fn encode_flac(pcm: &[i16]) -> Result<Vec<u8>> {
@@ -222,48 +190,17 @@ pub fn encode_flac(pcm: &[i16]) -> Result<Vec<u8>> {
     Ok(sink.into_inner())
 }
 
-/// Continuous pure-Rust MP3 encoder for glitch-free HTTP streaming across chunks.
-pub struct StreamingMp3Encoder {
-    enc: rusty_mp3::Mp3Encoder,
-}
-
-impl StreamingMp3Encoder {
-    pub fn new() -> Self {
-        Self {
-            enc: rusty_mp3::Mp3Encoder::new(rusty_mp3::Mp3EncoderConfig {
-                bitrate_kbps: 128,
-                vbr_quality: None,
-            }),
+fn mp3_drain(enc: &mut rusty_mp3::Mp3Encoder, cap: usize, ctx: &str) -> Result<Vec<u8>> {
+    use rusty_mp3::Error as Mp3Error;
+    let mut out = Vec::with_capacity(cap);
+    loop {
+        match enc.next_packet() {
+            Ok(pkt) => out.extend_from_slice(&pkt),
+            Err(Mp3Error::Again | Mp3Error::Eof) => break,
+            Err(e) => bail!("rusty_mp3 {ctx}: {e:?}"),
         }
     }
-
-    fn drain_packets(&mut self, cap: usize, ctx: &str) -> Result<Vec<u8>> {
-        use rusty_mp3::Error as Mp3Error;
-        let mut out = Vec::with_capacity(cap);
-        loop {
-            match self.enc.next_packet() {
-                Ok(pkt) => out.extend_from_slice(&pkt),
-                Err(Mp3Error::Again | Mp3Error::Eof) => break,
-                Err(e) => bail!("rusty_mp3 {ctx}: {e:?}"),
-            }
-        }
-        Ok(out)
-    }
-
-    pub fn push(&mut self, pcm: &[i16]) -> Result<Vec<u8>> {
-        if pcm.is_empty() {
-            return Ok(Vec::new());
-        }
-        self.enc
-            .push_pcm_s16(pcm, 1, SAMPLE_RATE)
-            .map_err(|e| anyhow!("rusty_mp3 push: {e:?}"))?;
-        self.drain_packets(pcm.len() / 2, "next_packet")
-    }
-
-    pub fn finish(&mut self) -> Result<Vec<u8>> {
-        self.enc.finish();
-        self.drain_packets(0, "finish")
-    }
+    Ok(out)
 }
 
 /// Continuous pure-Rust Ogg Opus encoder (RFC 7845, native 24 kHz mono — zero resampling).
@@ -332,17 +269,13 @@ impl StreamingOpusEncoder {
                 .encode(frame, OPUS_FRAME_SAMPLES, &mut self.pkt_buf)
                 .map_err(|e| anyhow!("rusty_opus encode: {e:?}"))?;
             self.granule_pos += OPUS_GRANULE_STEP;
-            let (end_info, gp) = if i + 1 == n_frames {
-                if finish {
-                    (
-                        PacketWriteEndInfo::EndStream,
-                        final_gp.min(self.granule_pos),
-                    )
-                } else {
-                    (PacketWriteEndInfo::EndPage, self.granule_pos)
-                }
-            } else {
-                (PacketWriteEndInfo::NormalPacket, self.granule_pos)
+            let (end_info, gp) = match (i + 1 == n_frames, finish) {
+                (true, true) => (
+                    PacketWriteEndInfo::EndStream,
+                    final_gp.min(self.granule_pos),
+                ),
+                (true, false) => (PacketWriteEndInfo::EndPage, self.granule_pos),
+                _ => (PacketWriteEndInfo::NormalPacket, self.granule_pos),
             };
             self.ogg
                 .write_packet(self.pkt_buf[..n].to_vec(), OPUS_SERIAL, end_info, gp)
@@ -353,9 +286,6 @@ impl StreamingOpusEncoder {
     }
 
     pub fn push(&mut self, pcm: &[i16]) -> Result<Vec<u8>> {
-        if pcm.is_empty() {
-            return Ok(Vec::new());
-        }
         self.total_samples_24k += pcm.len() as u64;
         self.pending
             .extend(pcm.iter().map(|&s| f32::from(s) / 32768.0));
@@ -364,14 +294,9 @@ impl StreamingOpusEncoder {
 
     pub fn finish(&mut self) -> Result<Vec<u8>> {
         // Append encoder lookahead zeros so the decoder recovers the tail after skipping pre_skip.
-        let lookahead_24k = (OPUS_PRE_SKIP_48K as usize) / 2;
-        self.pending
-            .resize(self.pending.len() + lookahead_24k, 0.0f32);
-        let rem = self.pending.len() % OPUS_FRAME_SAMPLES;
-        if rem != 0 {
-            self.pending
-                .resize(self.pending.len() + (OPUS_FRAME_SAMPLES - rem), 0.0f32);
-        }
+        let padded = (self.pending.len() + (OPUS_PRE_SKIP_48K as usize) / 2)
+            .next_multiple_of(OPUS_FRAME_SAMPLES);
+        self.pending.resize(padded, 0.0f32);
         self.encode_pending(true)
     }
 }
@@ -399,22 +324,19 @@ impl StreamingAacEncoder {
     }
 
     pub fn push(&mut self, pcm: &[i16]) -> Result<Vec<u8>> {
-        if pcm.is_empty() {
-            return Ok(Vec::new());
-        }
         self.pending.extend_from_slice(pcm);
-        let n_frames = self.pending.len() / AAC_FRAME_SAMPLES;
         let mut out = Vec::new();
-        for i in 0..n_frames {
-            let start = i * AAC_FRAME_SAMPLES;
+        let (chunks, rem) = self.pending.as_chunks::<AAC_FRAME_SAMPLES>();
+        for chunk in chunks {
             let frame = self
                 .enc
-                .encode_frame(&self.pending[start..start + AAC_FRAME_SAMPLES])
+                .encode_frame(chunk)
                 .map_err(|e| anyhow!("oxideav_aac encode_frame: {e:?}"))?;
             out.extend_from_slice(&frame);
             self.emitted_any = true;
         }
-        self.pending.drain(..n_frames * AAC_FRAME_SAMPLES);
+        let consumed = self.pending.len() - rem.len();
+        self.pending.drain(..consumed);
         Ok(out)
     }
 
@@ -442,7 +364,7 @@ impl StreamingAacEncoder {
 pub enum StreamingEncoder {
     Pcm,
     Wav,
-    Mp3(Box<StreamingMp3Encoder>),
+    Mp3(Box<rusty_mp3::Mp3Encoder>),
     Opus(Box<StreamingOpusEncoder>),
     Aac(Box<StreamingAacEncoder>),
     Flac(Vec<i16>),
@@ -453,7 +375,12 @@ impl StreamingEncoder {
         Ok(match fmt {
             AudioFormat::Pcm => Self::Pcm,
             AudioFormat::Wav => Self::Wav,
-            AudioFormat::Mp3 => Self::Mp3(Box::new(StreamingMp3Encoder::new())),
+            AudioFormat::Mp3 => Self::Mp3(Box::new(rusty_mp3::Mp3Encoder::new(
+                rusty_mp3::Mp3EncoderConfig {
+                    bitrate_kbps: 128,
+                    vbr_quality: None,
+                },
+            ))),
             AudioFormat::Opus => Self::Opus(Box::new(StreamingOpusEncoder::new()?)),
             AudioFormat::Aac => Self::Aac(Box::new(StreamingAacEncoder::new()?)),
             AudioFormat::Flac => Self::Flac(Vec::new()),
@@ -469,9 +396,16 @@ impl StreamingEncoder {
     }
 
     pub fn push(&mut self, pcm: &[i16]) -> Result<Vec<u8>> {
+        if pcm.is_empty() {
+            return Ok(Vec::new());
+        }
         match self {
             Self::Pcm | Self::Wav => Ok(encode_pcm_bytes(pcm)),
-            Self::Mp3(enc) => enc.push(pcm),
+            Self::Mp3(enc) => {
+                enc.push_pcm_s16(pcm, 1, SAMPLE_RATE)
+                    .map_err(|e| anyhow!("rusty_mp3 push: {e:?}"))?;
+                mp3_drain(enc, pcm.len() / 2, "next_packet")
+            }
             Self::Opus(enc) => enc.push(pcm),
             Self::Aac(enc) => enc.push(pcm),
             Self::Flac(buf) => {
@@ -484,7 +418,10 @@ impl StreamingEncoder {
     pub fn finish(&mut self) -> Result<Vec<u8>> {
         match self {
             Self::Pcm | Self::Wav => Ok(Vec::new()),
-            Self::Mp3(enc) => enc.finish(),
+            Self::Mp3(enc) => {
+                enc.finish();
+                mp3_drain(enc, 0, "finish")
+            }
             Self::Opus(enc) => enc.finish(),
             Self::Aac(enc) => enc.finish(),
             Self::Flac(buf) if !buf.is_empty() => encode_flac(buf),
@@ -494,21 +431,18 @@ impl StreamingEncoder {
 }
 
 pub fn encode_full(pcm: &[i16], fmt: AudioFormat) -> Result<Vec<u8>> {
-    match fmt {
-        AudioFormat::Pcm => Ok(encode_pcm_bytes(pcm)),
-        AudioFormat::Wav => Ok(encode_wav(pcm)),
-        AudioFormat::Flac => encode_flac(pcm),
-        AudioFormat::Mp3 | AudioFormat::Opus | AudioFormat::Aac => {
-            if pcm.is_empty() && fmt != AudioFormat::Opus {
-                return Ok(Vec::new());
-            }
-            let mut enc = StreamingEncoder::new(fmt)?;
-            let mut out = enc.header();
-            out.extend_from_slice(&enc.push(pcm)?);
-            out.extend_from_slice(&enc.finish()?);
-            Ok(out)
-        }
+    if fmt == AudioFormat::Wav {
+        let hdr = wav_header(u32::try_from(pcm.len() * 2).ok());
+        return Ok([&hdr[..], &encode_pcm_bytes(pcm)].concat());
     }
+    if pcm.is_empty() && fmt != AudioFormat::Opus {
+        return Ok(Vec::new());
+    }
+    let mut enc = StreamingEncoder::new(fmt)?;
+    let mut out = enc.header();
+    out.extend_from_slice(&enc.push(pcm)?);
+    out.extend_from_slice(&enc.finish()?);
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -584,5 +518,30 @@ mod tests {
         let (hdr, _) = oxideav_aac::adts::AdtsHeader::parse(&bytes).unwrap();
         assert_eq!(hdr.sample_rate(), SAMPLE_RATE);
         assert_eq!(hdr.channel_configuration, 1);
+    }
+
+    #[test]
+    fn handles_empty_tiny_and_silent_pcm_without_panicking() {
+        for fmt in AudioFormat::ALL {
+            let empty_full = encode_full(&[], fmt).unwrap();
+            if fmt == AudioFormat::Wav {
+                assert_eq!(empty_full.len(), 44);
+            }
+            let one_full = encode_full(&[1000i16], fmt).unwrap();
+            assert!(!one_full.is_empty(), "{fmt:?} 1-sample output empty");
+
+            let mut enc = StreamingEncoder::new(fmt).unwrap();
+            let _ = enc.header();
+            let _ = enc.push(&[]).unwrap();
+            let _ = enc.push(&[1000i16]).unwrap();
+            let _ = enc.finish().unwrap();
+        }
+        let silent = vec![0i16; 2400];
+        let mut ts = Vec::new();
+        assert_eq!(
+            trim_silence_and_adjust_timestamps(&silent, "hello.", 1.0, true, &mut ts),
+            silent
+        );
+        assert!(trim_silence_and_adjust_timestamps(&[], "", 1.0, true, &mut ts).is_empty());
     }
 }

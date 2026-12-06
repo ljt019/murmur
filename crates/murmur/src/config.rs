@@ -22,31 +22,15 @@ pub struct PlbertConfig {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct KokoroConfig {
-    pub max_dur: usize,
     pub plbert: PlbertConfig,
-    pub vocab: HashMap<String, i32>,
-    #[serde(skip)]
-    char_vocab: HashMap<char, i32>,
+    pub vocab: HashMap<char, i32>,
 }
 
 impl KokoroConfig {
     pub fn load(path: &Path) -> Result<Self> {
         let text = fs::read_to_string(path)
             .with_context(|| format!("reading config {}", path.display()))?;
-        let mut cfg: Self = serde_json::from_str(&text)
-            .with_context(|| format!("parsing config {}", path.display()))?;
-        cfg.char_vocab = cfg
-            .vocab
-            .iter()
-            .filter_map(|(k, &v)| {
-                let mut chars = k.chars();
-                match (chars.next(), chars.next()) {
-                    (Some(c), None) => Some((c, v)),
-                    _ => None,
-                }
-            })
-            .collect();
-        Ok(cfg)
+        serde_json::from_str(&text).with_context(|| format!("parsing config {}", path.display()))
     }
 
     /// Converts a phoneme string to `[0, id_0, ..., id_{n-1}, 0]` matching `KModel.forward`.
@@ -54,7 +38,7 @@ impl KokoroConfig {
         let mut ids = Vec::with_capacity(phonemes.chars().count() + 2);
         ids.push(0);
         for ch in phonemes.chars() {
-            if let Some(&id) = self.char_vocab.get(&ch) {
+            if let Some(&id) = self.vocab.get(&ch) {
                 ids.push(id);
             }
         }
@@ -95,8 +79,10 @@ fn hf_cache_dir() -> PathBuf {
         .unwrap_or_else(|| cache_base_dir().join("huggingface/hub"))
 }
 
+const MODEL_FILES: [&str; 2] = ["config.json", "kokoro-v1_0.pth"];
+
 fn is_complete_model_dir(p: &Path) -> bool {
-    p.join("kokoro-v1_0.pth").exists() && p.join("config.json").exists()
+    MODEL_FILES.iter().all(|f| p.join(f).exists())
 }
 
 /// Checks local caches for an existing Kokoro-82M directory without triggering downloads.
@@ -112,21 +98,16 @@ pub fn find_existing_model_dir(explicit: Option<&Path>) -> Option<PathBuf> {
             return Some(snap);
         }
     }
-    if let Ok(entries) = fs::read_dir(&hf_snaps) {
-        let mut dirs: Vec<PathBuf> = entries
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| is_complete_model_dir(p))
-            .collect();
-        dirs.sort();
-        if let Some(snap) = dirs.pop() {
-            return Some(snap);
-        }
+    if let Some(snap) = fs::read_dir(&hf_snaps)
+        .into_iter()
+        .flatten()
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| is_complete_model_dir(p))
+        .max()
+    {
+        return Some(snap);
     }
-    let local_cache = murmur_cache_dir().join("kokoro-82m");
-    if is_complete_model_dir(&local_cache) {
-        return Some(local_cache);
-    }
-    None
+    Some(murmur_cache_dir().join("kokoro-82m")).filter(|p| is_complete_model_dir(p))
 }
 
 /// Resolves a local Kokoro-82M directory, checking:
@@ -148,17 +129,9 @@ pub fn resolve_model_dir(explicit: Option<&Path>) -> Result<PathBuf> {
     }
 
     let local_cache = murmur_cache_dir().join("kokoro-82m");
-    fs::create_dir_all(local_cache.join("voices"))?;
-    download_hf_file(
-        DEFAULT_REPO_ID,
-        "config.json",
-        &local_cache.join("config.json"),
-    )?;
-    download_hf_file(
-        DEFAULT_REPO_ID,
-        "kokoro-v1_0.pth",
-        &local_cache.join("kokoro-v1_0.pth"),
-    )?;
+    for file in MODEL_FILES {
+        download_hf_file(DEFAULT_REPO_ID, file, &local_cache.join(file))?;
+    }
     Ok(local_cache)
 }
 
@@ -182,15 +155,17 @@ pub fn download_hf_file(repo_id: &str, filename: &str, dest: &Path) -> Result<()
     if let Some(parent) = dest.parent() {
         fs::create_dir_all(parent)?;
     }
-    let _ = rustls_graviola::default_provider().install_default();
     let url = format!("https://huggingface.co/{repo_id}/resolve/main/{filename}");
     info!("Downloading {url} -> {}", dest.display());
 
     // Issue the initial HF request without auto-redirect so we capture `x-linked-etag` (the true
     // LFS SHA-256) from huggingface.co and never forward `HF_TOKEN` to third-party CDN hosts.
-    let no_redirect_agent: ureq::Agent = ureq::Agent::config_builder()
-        .timeout_connect(Some(Duration::from_secs(30)))
-        .timeout_recv_response(Some(Duration::from_secs(60)))
+    let base_cfg = || {
+        ureq::Agent::config_builder()
+            .timeout_connect(Some(Duration::from_secs(30)))
+            .timeout_recv_response(Some(Duration::from_secs(60)))
+    };
+    let no_redirect_agent: ureq::Agent = base_cfg()
         .max_redirects(0)
         .http_status_as_error(false)
         .build()
@@ -220,9 +195,7 @@ pub fn download_hf_file(repo_id: &str, filename: &str, dest: &Path) -> Result<()
         } else {
             format!("https://huggingface.co{loc}")
         };
-        let cdn_agent: ureq::Agent = ureq::Agent::config_builder()
-            .timeout_connect(Some(Duration::from_secs(30)))
-            .timeout_recv_response(Some(Duration::from_secs(60)))
+        let cdn_agent: ureq::Agent = base_cfg()
             .timeout_per_call(Some(Duration::from_secs(1800)))
             .build()
             .into();
@@ -259,6 +232,7 @@ pub fn download_hf_file(repo_id: &str, filename: &str, dest: &Path) -> Result<()
             hasher.update(&buf[..n]);
         }
         file.flush()?;
+        drop(file);
         if let Some(expected) = expected_sha256 {
             let actual: String = hasher
                 .finalize()
@@ -269,18 +243,14 @@ pub fn download_hf_file(repo_id: &str, filename: &str, dest: &Path) -> Result<()
                 bail!("SHA-256 mismatch for {url}: expected {expected}, got {actual}");
             }
         }
-        Ok(())
+        fs::rename(&tmp, dest)
+            .with_context(|| format!("renaming {} -> {}", tmp.display(), dest.display()))
     })();
 
-    if let Err(e) = write_res {
+    if write_res.is_err() {
         let _ = fs::remove_file(&tmp);
-        return Err(e);
     }
-    if let Err(e) = fs::rename(&tmp, dest) {
-        let _ = fs::remove_file(&tmp);
-        return Err(e).with_context(|| format!("renaming {} -> {}", tmp.display(), dest.display()));
-    }
-    Ok(())
+    write_res
 }
 
 #[cfg(test)]

@@ -1,11 +1,8 @@
 //! Shared device helpers (target-agnostic across CUDA PTX and ROCm AMDGCN).
 
-#![allow(dead_code)]
-
-#[allow(unused_imports)]
 pub use crate::arch::{
-    atan2f, bid_x, bid_y, expf, f2i_rn, floorf, nbid_y, ntid, pack_bf2, rsqrtf, shuffle_xor_f32,
-    sinf, sqrtf, sync, tanhf, tid, to_bf,
+    atan2f, bid_x, bid_y, expf, f2i_rn, floorf, grid_sync, nbid_y, ntid, pack_bf2, rsqrtf,
+    shuffle_xor_f32, sinf, sqrtf, sync, tanhf, tid, to_bf,
 };
 
 pub const INT8_MAX_F: f32 = 127.0;
@@ -13,18 +10,8 @@ pub const PI: f32 = core::f32::consts::PI;
 pub const TWO_PI: f32 = 2.0 * core::f32::consts::PI;
 
 #[inline(always)]
-pub fn fmaxf(a: f32, b: f32) -> f32 {
-    a.max(b)
-}
-
-#[inline(always)]
-pub fn fminf(a: f32, b: f32) -> f32 {
-    a.min(b)
-}
-
-#[inline(always)]
 pub fn clamp_sym(x: f32, m: f32) -> f32 {
-    fminf(fmaxf(x, -m), m)
+    x.max(-m).min(m)
 }
 
 #[inline(always)]
@@ -89,17 +76,22 @@ pub fn warp_sum(mut v: f32) -> f32 {
 
 #[inline(always)]
 pub fn warp_max(mut v: f32) -> f32 {
-    v = fmaxf(v, shuffle_xor_f32(v, 16));
-    v = fmaxf(v, shuffle_xor_f32(v, 8));
-    v = fmaxf(v, shuffle_xor_f32(v, 4));
-    v = fmaxf(v, shuffle_xor_f32(v, 2));
-    v = fmaxf(v, shuffle_xor_f32(v, 1));
+    v = v.max(shuffle_xor_f32(v, 16));
+    v = v.max(shuffle_xor_f32(v, 8));
+    v = v.max(shuffle_xor_f32(v, 4));
+    v = v.max(shuffle_xor_f32(v, 2));
+    v = v.max(shuffle_xor_f32(v, 1));
     v
 }
 
 /// Race-free two-barrier block reduction (blockDim.x a multiple of 32, at most 1024).
 #[inline(always)]
-unsafe fn block_reduce<F: Fn(f32) -> f32>(v: f32, smem: *mut f32, identity: f32, warp_op: F) -> f32 {
+unsafe fn block_reduce<F: Fn(f32) -> f32>(
+    v: f32,
+    smem: *mut f32,
+    identity: f32,
+    warp_op: F,
+) -> f32 {
     let lane = tid() & 31;
     let wid = tid() >> 5;
     let nwarps = ntid() >> 5;
@@ -127,6 +119,24 @@ pub unsafe fn block_max(v: f32, smem: *mut f32) -> f32 {
     unsafe { block_reduce(v, smem, -f32::MAX, warp_max) }
 }
 
+#[inline(always)]
+pub fn chan_idx(idx: i32, c_dim: i32) -> usize {
+    if (c_dim & (c_dim - 1)) == 0 {
+        (idx & (c_dim - 1)) as usize
+    } else {
+        (idx % c_dim) as usize
+    }
+}
+
+#[inline(always)]
+pub unsafe fn load_or_zero(p: *const f32, i: usize) -> f32 {
+    if !p.is_null() {
+        unsafe { *p.add(i) }
+    } else {
+        0.0
+    }
+}
+
 #[repr(C, align(16))]
-#[derive(Clone, Copy)]
-pub struct U4(pub [u32; 4]);
+#[derive(Copy, Clone)]
+pub struct F4(pub f32, pub f32, pub f32, pub f32);

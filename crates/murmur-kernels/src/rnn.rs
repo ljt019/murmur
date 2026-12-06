@@ -1,110 +1,103 @@
-//! Fused Bidirectional LSTM step kernel for Kokoro-82M (`hidden_size = 256` per direction).
+//! Persistent cooperative Bidirectional LSTM kernel for Kokoro-82M (`hidden_size = 256` per dir).
 //!
-//! Input projections `X_ih_fwd = X @ W_ih_fwd^T + b_ih_fwd + b_hh_fwd` (`[T, 1024]`) and
-//! `X_ih_bwd = X @ W_ih_bwd^T + b_ih_bwd + b_hh_bwd` (`[T, 1024]`) are computed in one batched
-//! GEMM up front. Each step `t = 0..T` launches ONE kernel with `grid = (8, 2), block = (256,)`
-//! where:
-//! - `bid_y == 0` advances the forward direction at timestep `t`
-//! - `bid_y == 1` advances the backward direction at timestep `T - 1 - t`
-//! - Each block computes 32 hidden units (8 threads per hidden unit cooperating across `k = 0..256`
-//!   for all 4 gates `i, f, g, o`, using `h_prev[0..256]` cached in shared memory).
+//! Input projections `X_ih_fwd = X @ W_ih_fwd^T` and `X_ih_bwd = X @ W_ih_bwd^T` (`[T, 1024]`) are
+//! computed in one batched GEMM up front. A single cooperative kernel launch (`grid = (32, 2)`,
+//! `block = (256,)`) runs all `seq_len` timesteps on GPU using a grid barrier between steps:
+//! - `bid_y == 0` advances forward `0..seq_len`, `bid_y == 1` advances backward `seq_len-1..=0`
+//! - Each block owns 8 hidden units (1 full warp / 32 threads per unit with 128-bit `F4` loads
+//!   across `k = 0..256` for all 4 gates `i, f, g, o`), keeping `c_state` in registers and `h_prev`
+//!   in shared memory.
 
-use crate::common::{bid_x, bid_y, shuffle_xor_f32, sigmoid, sync, tanhf, tid};
+use crate::common::{F4, bid_x, bid_y, grid_sync, sigmoid, sync, tanhf, tid, warp_sum};
 
-// Grid: `(8, 2)`, Block: `(256,)` (`H = 256`, 32 hidden units per block, 8 threads per hidden unit).
+#[inline(always)]
+fn dot4(a: F4, b: F4) -> f32 {
+    a.0 * b.0 + a.1 * b.1 + a.2 * b.2 + a.3 * b.3
+}
+
+// Grid: `(32, 2)`, Block: `(256,)` (cooperative launch, 64 co-resident blocks).
+// 8 hidden units/block, 1 full warp (32 threads)/unit with 128-bit `F4` coalesced loads (2 iters).
 // `out` is `[T, 512]` (fwd in `0..256`, bwd in `256..512`).
-// `h_state` is `[2, 256]` (fwd `0..256`, bwd `256..512`), updated in-place via `h_next`.
-// `c_state` is `[2, 256]` (fwd `0..256`, bwd `256..512`), updated in-place.
 gpu_kernel! {
     launch_bounds(256);
-    pub unsafe fn bilstm_step_h256(
+    pub unsafe fn bilstm_h256_coop(
         x_ih_fwd: *const f32,
         x_ih_bwd: *const f32,
+        b_ih_fwd: *const f32,
+        b_ih_bwd: *const f32,
         w_hh_fwd: *const f32,
         w_hh_bwd: *const f32,
-        h_prev: *const f32,
-        h_next: *mut f32,
-        c_state: *mut f32,
         out: *mut f32,
-        step: i32,
+        barrier: *mut u32,
         seq_len: i32,
     ) {
-        shared_mem!(bilstm_step_h256; s_h: [f32; 256]);
+        shared_mem!(bilstm_h256_coop; s_h: [f32; 256]);
         let dir = bid_y(); // 0 = fwd, 1 = bwd
-        let t = if dir == 0 { step } else { seq_len - 1 - step };
         let dir_off = (dir as usize) * 256;
-
-        // Cooperative load of h_prev[dir, 0..256] into shared memory.
         let lt = tid() as usize;
-        let hv = if step == 0 {
-            0.0f32
-        } else {
-            unsafe { *h_prev.add(dir_off + lt) }
-        };
-        unsafe { *s_h.add(lt) = hv };
-        sync();
-
-        // 8 threads per hidden unit j in [bid_x * 32 .. bid_x * 32 + 32)
-        let sub = tid() & 7; // 0..8
-        let j = (bid_x() * 32 + (tid() >> 3)) as usize; // 0..256
+        let sub = tid() & 31; // 0..32 (one full warp per hidden unit)
+        let j = (bid_x() * 8 + (tid() >> 5)) as usize; // 0..256
 
         let w_hh = if dir == 0 { w_hh_fwd } else { w_hh_bwd };
         let x_ih = if dir == 0 { x_ih_fwd } else { x_ih_bwd };
+        let b_ih = if dir == 0 { b_ih_fwd } else { b_ih_bwd };
+
+        let bi = unsafe { *b_ih.add(j) };
+        let bf = unsafe { *b_ih.add(256 + j) };
+        let bg = unsafe { *b_ih.add(512 + j) };
+        let bo = unsafe { *b_ih.add(768 + j) };
 
         let row_i = j * 256;
         let row_f = (256 + j) * 256;
         let row_g = (512 + j) * 256;
         let row_o = (768 + j) * 256;
 
-        let mut acc_i = 0.0f32;
-        let mut acc_f = 0.0f32;
-        let mut acc_g = 0.0f32;
-        let mut acc_o = 0.0f32;
+        let mut c_val = 0.0f32;
+        let mut step = 0;
+        while step < seq_len {
+            let t = if dir == 0 { step } else { seq_len - 1 - step };
+            let mut acc_i = 0.0f32;
+            let mut acc_f = 0.0f32;
+            let mut acc_g = 0.0f32;
+            let mut acc_o = 0.0f32;
 
-        if step > 0 {
-            let mut k = sub as usize;
-            while k < 256 {
-                let h = unsafe { *s_h.add(k) };
-                acc_i += unsafe { *w_hh.add(row_i + k) } * h;
-                acc_f += unsafe { *w_hh.add(row_f + k) } * h;
-                acc_g += unsafe { *w_hh.add(row_g + k) } * h;
-                acc_o += unsafe { *w_hh.add(row_o + k) } * h;
-                k += 8;
+            if step > 0 {
+                unsafe { grid_sync(barrier, 64) };
+                let prev_t = (if dir == 0 { step - 1 } else { seq_len - step }) as usize;
+                unsafe { *s_h.add(lt) = *out.add(prev_t * 512 + dir_off + lt) };
+                sync();
+
+                let k0 = (sub as usize) << 2;
+                let k1 = k0 + 128;
+                let h0 = unsafe { *(s_h.add(k0) as *const F4) };
+                let h1 = unsafe { *(s_h.add(k1) as *const F4) };
+                acc_i = dot4(unsafe { *(w_hh.add(row_i + k0) as *const F4) }, h0)
+                    + dot4(unsafe { *(w_hh.add(row_i + k1) as *const F4) }, h1);
+                acc_f = dot4(unsafe { *(w_hh.add(row_f + k0) as *const F4) }, h0)
+                    + dot4(unsafe { *(w_hh.add(row_f + k1) as *const F4) }, h1);
+                acc_g = dot4(unsafe { *(w_hh.add(row_g + k0) as *const F4) }, h0)
+                    + dot4(unsafe { *(w_hh.add(row_g + k1) as *const F4) }, h1);
+                acc_o = dot4(unsafe { *(w_hh.add(row_o + k0) as *const F4) }, h0)
+                    + dot4(unsafe { *(w_hh.add(row_o + k1) as *const F4) }, h1);
             }
-        }
 
-        // Reduce across the 8 threads owning hidden unit j (all within the same warp!).
-        #[inline(always)]
-        fn reduce8(mut v: f32) -> f32 {
-            v += shuffle_xor_f32(v, 4);
-            v += shuffle_xor_f32(v, 2);
-            v += shuffle_xor_f32(v, 1);
-            v
-        }
-        acc_i = reduce8(acc_i);
-        acc_f = reduce8(acc_f);
-        acc_g = reduce8(acc_g);
-        acc_o = reduce8(acc_o);
+            acc_i = warp_sum(acc_i);
+            acc_f = warp_sum(acc_f);
+            acc_g = warp_sum(acc_g);
+            acc_o = warp_sum(acc_o);
 
-        if sub == 0 {
-            let x_base = (t as usize) * 1024;
-            let gi = sigmoid(acc_i + unsafe { *x_ih.add(x_base + j) });
-            let gf = sigmoid(acc_f + unsafe { *x_ih.add(x_base + 256 + j) });
-            let gg = tanhf(acc_g + unsafe { *x_ih.add(x_base + 512 + j) });
-            let go = sigmoid(acc_o + unsafe { *x_ih.add(x_base + 768 + j) });
+            if sub == 0 {
+                let x_base = (t as usize) * 1024;
+                let gi = sigmoid(acc_i + (unsafe { *x_ih.add(x_base + j) } + bi));
+                let gf = sigmoid(acc_f + (unsafe { *x_ih.add(x_base + 256 + j) } + bf));
+                let gg = tanhf(acc_g + (unsafe { *x_ih.add(x_base + 512 + j) } + bg));
+                let go = sigmoid(acc_o + (unsafe { *x_ih.add(x_base + 768 + j) } + bo));
 
-            let c_prev = if step == 0 {
-                0.0f32
-            } else {
-                unsafe { *c_state.add(dir_off + j) }
-            };
-            let c_new = gf * c_prev + gi * gg;
-            let h_new = go * tanhf(c_new);
-            unsafe {
-                *c_state.add(dir_off + j) = c_new;
-                *h_next.add(dir_off + j) = h_new;
-                *out.add((t as usize) * 512 + dir_off + j) = h_new;
+                c_val = gf * c_val + gi * gg;
+                let h_new = go * tanhf(c_val);
+                unsafe { *out.add((t as usize) * 512 + dir_off + j) = h_new };
             }
+            step += 1;
         }
     }
 }

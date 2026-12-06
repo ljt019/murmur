@@ -10,8 +10,11 @@ use crate::audio::{
     wav_header,
 };
 use crate::config::{KokoroConfig, SAMPLE_RATE};
-use crate::engine::{KokoroEngine, SynthOutput};
-use crate::g2p::{NormalizationOptions, PhonemeChunk, WordTimestamp, chunk_english_text};
+use crate::engine::{KokoroEngine, SynthOutput, max_phonemes_for_speed};
+use crate::g2p::{
+    NormalizationOptions, PhonemeChunk, WordTimestamp, chunk_english_text,
+    chunk_english_text_capped,
+};
 use crate::voices::{VoiceManager, VoicePack, is_british, is_supported_model_name};
 use anyhow::Result;
 use axum::{
@@ -31,7 +34,6 @@ use prometheus_client::{
     registry::{Metric, Registry},
 };
 use serde::{Deserialize, Serialize};
-use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::sync::atomic::AtomicU64;
 use std::time::{Duration, Instant};
@@ -167,14 +169,10 @@ impl ServerMetrics {
         }
     }
 
-    fn record_ttfa(&self, ttfa_s: f64) {
-        self.time_to_first_audio_seconds.observe(ttfa_s);
-    }
-
-    fn track_in_flight(&self) -> InFlightGuard {
-        self.in_flight.inc();
-        InFlightGuard {
-            gauge: self.in_flight.clone(),
+    fn record_ttfa(&self, t0: &mut Option<Instant>) {
+        if let Some(t) = t0.take() {
+            self.time_to_first_audio_seconds
+                .observe(t.elapsed().as_secs_f64());
         }
     }
 
@@ -185,16 +183,6 @@ impl ServerMetrics {
     }
 }
 
-struct InFlightGuard {
-    gauge: Gauge,
-}
-
-impl Drop for InFlightGuard {
-    fn drop(&mut self) {
-        self.gauge.dec();
-    }
-}
-
 pub struct AppState {
     pub engine: Mutex<KokoroEngine>,
     /// Immutable metadata copied out of `KokoroEngine` at startup so `/health` and
@@ -202,6 +190,7 @@ pub struct AppState {
     pub config: Arc<KokoroConfig>,
     pub arch: String,
     pub quant: &'static str,
+    pub max_frames: usize,
     pub voices: VoiceManager,
     pub default_voice: String,
     pub metrics: ServerMetrics,
@@ -212,12 +201,14 @@ impl AppState {
     pub fn new(engine: KokoroEngine, voices: VoiceManager, default_voice: String) -> Self {
         let config = Arc::new(engine.config.clone());
         let arch = engine.gpu_info.arch.clone();
-        let quant = engine.quant_mode().name();
+        let quant = engine.weights.quant.name();
+        let max_frames = engine.max_frames;
         Self {
             engine: Mutex::new(engine),
             config,
             arch,
             quant,
+            max_frames,
             voices,
             default_voice,
             metrics: ServerMetrics::default(),
@@ -256,42 +247,46 @@ struct ApiError {
 }
 
 impl ApiError {
-    fn bad_request(code: &'static str, msg: impl Into<String>) -> Self {
+    fn new(status: StatusCode, code: &'static str, msg: impl Into<String>) -> Self {
         Self {
-            status: StatusCode::BAD_REQUEST,
+            status,
             code,
             message: msg.into(),
         }
     }
 
-    fn internal(code: &'static str, msg: impl Into<String>) -> Self {
-        Self {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            code,
-            message: msg.into(),
-        }
+    fn bad_request(code: &'static str, msg: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, code, msg)
     }
 
     fn busy() -> Self {
-        Self {
-            status: StatusCode::SERVICE_UNAVAILABLE,
-            code: "server_busy",
-            message: "Too many concurrent synthesis requests".to_string(),
-        }
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "server_busy",
+            "Too many concurrent synthesis requests",
+        )
     }
 }
 
 impl From<anyhow::Error> for ApiError {
     fn from(e: anyhow::Error) -> Self {
         error!("inference error: {e:#}");
-        Self::internal("inference_error", e.to_string())
+        Self::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "inference_error",
+            e.to_string(),
+        )
     }
 }
 
 impl From<JoinError> for ApiError {
     fn from(e: JoinError) -> Self {
         error!("worker join error: {e}");
-        Self::internal("join_error", e.to_string())
+        Self::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "join_error",
+            e.to_string(),
+        )
     }
 }
 
@@ -348,38 +343,25 @@ impl Default for SpeechRequest {
 #[derive(Debug, Serialize)]
 struct CaptionedSpeechResponse {
     audio: String,
-    audio_format: String,
+    audio_format: &'static str,
     timestamps: Vec<WordTimestamp>,
 }
 
 #[derive(Debug, Deserialize)]
 struct PhonemizeRequest {
     text: String,
-    #[serde(default = "default_lang")]
-    language: String,
-}
-
-fn default_lang() -> String {
-    "a".to_string()
-}
-
-#[derive(Debug, Serialize)]
-struct PhonemizeResponse {
-    phonemes: String,
-    tokens: Vec<i32>,
+    language: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct GenerateFromPhonemesRequest {
     phonemes: String,
-    #[serde(default)]
     voice: Option<String>,
-    #[serde(default = "default_speed")]
-    speed: f32,
+    speed: Option<f32>,
 }
 
-fn default_speed() -> f32 {
-    1.0
+fn bad<T>(code: &'static str, msg: impl Into<String>) -> Result<T, ApiError> {
+    Err(ApiError::bad_request(code, msg))
 }
 
 struct PreparedSpeech {
@@ -395,10 +377,10 @@ struct PreparedSpeech {
 
 fn validate_speed(speed: f32) -> Result<(), ApiError> {
     if !(0.25..=4.0).contains(&speed) {
-        return Err(ApiError::bad_request(
+        return bad(
             "invalid_speed",
             format!("speed must be in [0.25, 4.0], got {speed}"),
-        ));
+        );
     }
     Ok(())
 }
@@ -407,29 +389,24 @@ fn validate_speed(speed: f32) -> Result<(), ApiError> {
 /// resolution (potentially downloading from HF) and CPU/neural G2P on a blocking thread.
 async fn prepare_speech(
     state: &Arc<AppState>,
+    endpoint: &'static str,
     req: SpeechRequest,
 ) -> Result<PreparedSpeech, ApiError> {
     if !is_supported_model_name(&req.model) {
-        return Err(ApiError::bad_request(
-            "invalid_model",
-            format!("Unsupported model: {}", req.model),
-        ));
+        return bad("invalid_model", format!("Unsupported model: {}", req.model));
     }
     if req.input.trim().is_empty() {
-        return Err(ApiError::bad_request(
-            "empty_input",
-            "Input text cannot be empty",
-        ));
+        return bad("empty_input", "Input text cannot be empty");
     }
     validate_speed(req.speed)?;
     if !(0.0..=10.0).contains(&req.volume_multiplier) {
-        return Err(ApiError::bad_request(
+        return bad(
             "invalid_volume",
             format!(
                 "volume_multiplier must be in [0.0, 10.0], got {}",
                 req.volume_multiplier
             ),
-        ));
+        );
     }
     let fmt = AudioFormat::parse(&req.response_format)
         .map_err(|e| ApiError::bad_request("invalid_format", e.to_string()))?;
@@ -438,9 +415,6 @@ async fn prepare_speech(
         .map_err(|_| ApiError::busy())?;
 
     let voice_expr = req.voice.unwrap_or_else(|| state.default_voice.clone());
-    let lang_code = req.lang_code;
-    let input = req.input;
-    let norm_opts = req.normalization_options;
     let state_bg = Arc::clone(state);
 
     let (pack, chunks) = tokio::task::spawn_blocking(
@@ -449,18 +423,19 @@ async fn prepare_speech(
                 .voices
                 .get(&voice_expr)
                 .map_err(|e| ApiError::bad_request("invalid_voice", e.to_string()))?;
-            let british = is_british(lang_code.as_deref(), &resolved_name);
-            let chunks = chunk_english_text(&input, british, &norm_opts);
+            let british = is_british(req.lang_code.as_deref(), &resolved_name);
+            let max_ph = max_phonemes_for_speed(state_bg.max_frames, req.speed);
+            let chunks =
+                chunk_english_text_capped(&req.input, british, &req.normalization_options, max_ph);
             if chunks.is_empty() {
-                return Err(ApiError::bad_request(
-                    "no_speakable_text",
-                    "Input produced no speakable phonemes",
-                ));
+                return bad("no_speakable_text", "Input produced no speakable phonemes");
             }
             Ok((pack, chunks))
         },
     )
     .await??;
+
+    state.metrics.record_request(endpoint, fmt, req.stream);
 
     Ok(PreparedSpeech {
         pack,
@@ -474,12 +449,6 @@ async fn prepare_speech(
     })
 }
 
-struct SynthChunkOut {
-    idx: usize,
-    pcm: Vec<i16>,
-    timestamps: Vec<WordTimestamp>,
-}
-
 /// Shared per-chunk GPU synthesis, metrics, silence trimming, and cumulative timestamp offset
 /// pipeline used by all streaming and non-streaming endpoints.
 fn synthesize_chunks(
@@ -487,7 +456,7 @@ fn synthesize_chunks(
     prep: &PreparedSpeech,
     want_ts: bool,
     mut is_cancelled: impl FnMut() -> bool,
-    mut on_chunk: impl FnMut(SynthChunkOut) -> Result<ControlFlow<()>>,
+    mut on_chunk: impl FnMut(usize, Vec<i16>, Vec<WordTimestamp>) -> Result<()>,
 ) -> Result<()> {
     let total = prep.chunks.len();
     let mut offset_s = 0.0f64;
@@ -508,34 +477,58 @@ fn synthesize_chunks(
             want_ts,
             &mut offset_s,
         );
-        if on_chunk(SynthChunkOut {
-            idx,
-            pcm,
-            timestamps,
-        })?
-        .is_break()
-        {
-            return Ok(());
-        }
+        on_chunk(idx, pcm, timestamps)?;
     }
     Ok(())
+}
+
+fn synthesize_all(
+    state: &AppState,
+    prep: &PreparedSpeech,
+    want_ts: bool,
+) -> Result<(Vec<i16>, Vec<WordTimestamp>)> {
+    let (mut all_pcm, mut all_ts) = (Vec::new(), Vec::new());
+    synthesize_chunks(
+        state,
+        prep,
+        want_ts,
+        || false,
+        |_, pcm, ts| {
+            all_pcm.extend_from_slice(&pcm);
+            all_ts.extend(ts);
+            Ok(())
+        },
+    )?;
+    Ok((all_pcm, all_ts))
 }
 
 fn send_stream_err(tx: &mpsc::Sender<Result<Vec<u8>, std::io::Error>>, e: impl std::fmt::Display) {
     let _ = tx.blocking_send(Err(std::io::Error::other(e.to_string())));
 }
 
-fn audio_headers(fmt: AudioFormat, streaming: bool) -> HeaderMap {
+fn stream_response(
+    headers: HeaderMap,
+    work: impl FnOnce(mpsc::Sender<Result<Vec<u8>, std::io::Error>>) + Send + 'static,
+) -> Response {
+    let (tx, rx) = mpsc::channel(8);
+    tokio::task::spawn_blocking(move || work(tx));
+    (headers, Body::from_stream(ReceiverStream::new(rx))).into_response()
+}
+
+fn response_headers(
+    content_type: &'static str,
+    filename_ext: Option<&str>,
+    streaming: bool,
+) -> HeaderMap {
     let mut headers = HeaderMap::new();
-    headers.insert(
-        header::CONTENT_TYPE,
-        HeaderValue::from_static(fmt.content_type()),
-    );
-    headers.insert(
-        header::CONTENT_DISPOSITION,
-        HeaderValue::from_str(&format!("attachment; filename=speech.{}", fmt.extension()))
-            .expect("valid ASCII header"),
-    );
+    headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(content_type));
+    if let Some(ext) = filename_ext {
+        headers.insert(
+            header::CONTENT_DISPOSITION,
+            HeaderValue::from_str(&format!("attachment; filename=speech.{ext}"))
+                .expect("valid ASCII header"),
+        );
+    }
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
     if streaming {
         headers.insert("x-accel-buffering", HeaderValue::from_static("no"));
@@ -548,73 +541,41 @@ async fn handle_speech(
     Json(req): Json<SpeechRequest>,
 ) -> Result<Response, ApiError> {
     let req_t0 = Instant::now();
-    let prep = prepare_speech(&state, req).await?;
-    state
-        .metrics
-        .record_request("/v1/audio/speech", prep.fmt, prep.stream);
-    let in_flight = state.metrics.track_in_flight();
+    let prep = prepare_speech(&state, "/v1/audio/speech", req).await?;
+    let fmt = prep.fmt;
+    let headers = response_headers(fmt.content_type(), Some(fmt.extension()), prep.stream);
 
     if !prep.stream {
-        let state_bg = Arc::clone(&state);
-        let fmt = prep.fmt;
         let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>> {
-            let _guard = in_flight;
-            let mut all_pcm = Vec::new();
-            synthesize_chunks(
-                &state_bg,
-                &prep,
-                false,
-                || false,
-                |chunk| {
-                    all_pcm.extend_from_slice(&chunk.pcm);
-                    Ok(ControlFlow::Continue(()))
-                },
-            )?;
+            let (all_pcm, _) = synthesize_all(&state, &prep, false)?;
             encode_full(&all_pcm, fmt)
         })
         .await??;
-        return Ok((StatusCode::OK, audio_headers(fmt, false), bytes).into_response());
+        return Ok((headers, bytes).into_response());
     }
 
-    // Streaming audio response
-    let (tx, rx) = mpsc::channel::<Result<Vec<u8>, std::io::Error>>(8);
-    let state_bg = Arc::clone(&state);
-    let fmt = prep.fmt;
-
-    tokio::task::spawn_blocking(move || {
-        let _guard = in_flight;
-        let mut enc = match StreamingEncoder::new(fmt) {
-            Ok(e) => e,
-            Err(e) => {
-                send_stream_err(&tx, e);
-                return;
-            }
+    Ok(stream_response(headers, move |tx| {
+        let Ok(mut enc) = StreamingEncoder::new(fmt).inspect_err(|e| send_stream_err(&tx, e))
+        else {
+            return;
         };
         let hdr = enc.header();
         if !hdr.is_empty() && tx.blocking_send(Ok(hdr)).is_err() {
             return;
         }
-        let mut sent_first_audio = false;
-        let mut mark_ttfa = || {
-            if !sent_first_audio {
-                state_bg.metrics.record_ttfa(req_t0.elapsed().as_secs_f64());
-                sent_first_audio = true;
-            }
-        };
+        let mut ttfa_t0 = Some(req_t0);
         let res = synthesize_chunks(
-            &state_bg,
+            &state,
             &prep,
             false,
             || tx.is_closed(),
-            |chunk| {
-                let bytes = enc.push(&chunk.pcm)?;
+            |_, pcm, _| {
+                let bytes = enc.push(&pcm)?;
                 if !bytes.is_empty() {
-                    mark_ttfa();
-                    if tx.blocking_send(Ok(bytes)).is_err() {
-                        return Ok(ControlFlow::Break(()));
-                    }
+                    state.metrics.record_ttfa(&mut ttfa_t0);
+                    let _ = tx.blocking_send(Ok(bytes));
                 }
-                Ok(ControlFlow::Continue(()))
+                Ok(())
             },
         );
         if let Err(e) = res {
@@ -627,20 +588,13 @@ async fn handle_speech(
         }
         match enc.finish() {
             Ok(tail) if !tail.is_empty() => {
-                mark_ttfa();
+                state.metrics.record_ttfa(&mut ttfa_t0);
                 let _ = tx.blocking_send(Ok(tail));
             }
             Ok(_) => {}
             Err(e) => send_stream_err(&tx, e),
         }
-    });
-
-    Ok((
-        StatusCode::OK,
-        audio_headers(fmt, true),
-        Body::from_stream(ReceiverStream::new(rx)),
-    )
-        .into_response())
+    }))
 }
 
 /// Kokoro-FastAPI compatible `/dev/captioned_speech` endpoint:
@@ -651,133 +605,84 @@ async fn handle_captioned_speech(
     Json(req): Json<SpeechRequest>,
 ) -> Result<Response, ApiError> {
     let req_t0 = Instant::now();
-    let prep = prepare_speech(&state, req).await?;
-    state
-        .metrics
-        .record_request("/dev/captioned_speech", prep.fmt, prep.stream);
-    let in_flight = state.metrics.track_in_flight();
-    let content_type = prep.fmt.content_type().to_string();
+    let prep = prepare_speech(&state, "/dev/captioned_speech", req).await?;
+    let fmt = prep.fmt;
+    let audio_format = fmt.content_type();
 
     if !prep.stream {
-        let state_bg = Arc::clone(&state);
-        let fmt = prep.fmt;
         let payload = tokio::task::spawn_blocking(move || -> Result<CaptionedSpeechResponse> {
-            let _guard = in_flight;
-            let mut all_pcm = Vec::new();
-            let mut all_ts = Vec::new();
-            synthesize_chunks(
-                &state_bg,
-                &prep,
-                prep.return_timestamps,
-                || false,
-                |chunk| {
-                    all_pcm.extend_from_slice(&chunk.pcm);
-                    all_ts.extend(chunk.timestamps);
-                    Ok(ControlFlow::Continue(()))
-                },
-            )?;
+            let (all_pcm, all_ts) = synthesize_all(&state, &prep, prep.return_timestamps)?;
             let audio_bytes = encode_full(&all_pcm, fmt)?;
             Ok(CaptionedSpeechResponse {
                 audio: BASE64.encode(&audio_bytes),
-                audio_format: content_type,
+                audio_format,
                 timestamps: all_ts,
             })
         })
         .await??;
-        return Ok((StatusCode::OK, Json(payload)).into_response());
+        return Ok(Json(payload).into_response());
     }
 
-    // Streaming NDJSON captioned speech (matches Kokoro-FastAPI JSONStreamingResponse)
-    let (tx, rx) = mpsc::channel::<Result<Vec<u8>, std::io::Error>>(8);
-    let state_bg = Arc::clone(&state);
-    let fmt = prep.fmt;
-
-    tokio::task::spawn_blocking(move || {
-        let _guard = in_flight;
-        let mut sent_first_audio = false;
+    let headers = response_headers("application/json", None, true);
+    Ok(stream_response(headers, move |tx| {
+        let mut ttfa_t0 = Some(req_t0);
         let res = synthesize_chunks(
-            &state_bg,
+            &state,
             &prep,
             prep.return_timestamps,
             || tx.is_closed(),
-            |chunk| {
+            |idx, pcm, timestamps| {
                 let bytes = match fmt {
-                    AudioFormat::Wav if chunk.idx == 0 => {
-                        let mut b = wav_header(None).to_vec();
-                        b.extend_from_slice(&encode_pcm_bytes(&chunk.pcm));
-                        b
+                    AudioFormat::Wav if idx == 0 => {
+                        [&wav_header(None)[..], &encode_pcm_bytes(&pcm)].concat()
                     }
-                    AudioFormat::Wav | AudioFormat::Pcm => encode_pcm_bytes(&chunk.pcm),
+                    AudioFormat::Wav | AudioFormat::Pcm => encode_pcm_bytes(&pcm),
                     AudioFormat::Mp3 | AudioFormat::Opus | AudioFormat::Aac | AudioFormat::Flac => {
-                        encode_full(&chunk.pcm, fmt)?
+                        encode_full(&pcm, fmt)?
                     }
                 };
                 let resp = CaptionedSpeechResponse {
                     audio: BASE64.encode(&bytes),
-                    audio_format: content_type.clone(),
-                    timestamps: chunk.timestamps,
+                    audio_format,
+                    timestamps,
                 };
                 let mut line = serde_json::to_vec(&resp)?;
                 line.push(b'\n');
-                if !sent_first_audio {
-                    state_bg.metrics.record_ttfa(req_t0.elapsed().as_secs_f64());
-                    sent_first_audio = true;
-                }
-                if tx.blocking_send(Ok(line)).is_err() {
-                    return Ok(ControlFlow::Break(()));
-                }
-                Ok(ControlFlow::Continue(()))
+                state.metrics.record_ttfa(&mut ttfa_t0);
+                let _ = tx.blocking_send(Ok(line));
+                Ok(())
             },
         );
         if let Err(e) = res {
             error!("captioned stream inference failed: {e:#}");
             send_stream_err(&tx, e);
         }
-    });
-
-    Ok((
-        StatusCode::OK,
-        [
-            (
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("application/json"),
-            ),
-            (header::CACHE_CONTROL, HeaderValue::from_static("no-cache")),
-            (
-                header::HeaderName::from_static("x-accel-buffering"),
-                HeaderValue::from_static("no"),
-            ),
-        ],
-        Body::from_stream(ReceiverStream::new(rx)),
-    )
-        .into_response())
+    }))
 }
 
 async fn handle_phonemize(
     State(state): State<Arc<AppState>>,
     Json(req): Json<PhonemizeRequest>,
-) -> Result<Json<PhonemizeResponse>, ApiError> {
+) -> Result<Json<serde_json::Value>, ApiError> {
     if req.text.trim().is_empty() {
-        return Err(ApiError::bad_request("empty_text", "Text cannot be empty"));
+        return bad("empty_text", "Text cannot be empty");
     }
-    let british = is_british(Some(&req.language), "");
+    let british = is_british(req.language.as_deref(), "");
     let config = Arc::clone(&state.config);
-    let text = req.text;
-    let resp = tokio::task::spawn_blocking(move || -> Result<PhonemizeResponse, ApiError> {
-        let chunks = chunk_english_text(&text, british, &NormalizationOptions::default());
+    let resp = tokio::task::spawn_blocking(move || -> Result<serde_json::Value, ApiError> {
+        let chunks = chunk_english_text(&req.text, british, &NormalizationOptions::default());
         let phonemes = chunks
             .iter()
             .map(|c| c.phonemes.as_str())
             .collect::<Vec<_>>()
             .join(" ");
-        let mut tokens = Vec::new();
-        for c in &chunks {
-            let chunk_ids = config
-                .encode_phonemes(&c.phonemes)
-                .map_err(|e| ApiError::bad_request("phonemize_error", e.to_string()))?;
-            tokens.extend(chunk_ids);
-        }
-        Ok(PhonemizeResponse { phonemes, tokens })
+        let tokens = chunks
+            .iter()
+            .map(|c| config.encode_phonemes(&c.phonemes))
+            .collect::<Result<Vec<_>>>()
+            .map_err(|e| ApiError::bad_request("phonemize_error", e.to_string()))?
+            .concat();
+        Ok(serde_json::json!({ "phonemes": phonemes, "tokens": tokens }))
     })
     .await??;
     Ok(Json(resp))
@@ -788,46 +693,38 @@ async fn handle_generate_from_phonemes(
     Json(req): Json<GenerateFromPhonemesRequest>,
 ) -> Result<Response, ApiError> {
     if req.phonemes.trim().is_empty() {
-        return Err(ApiError::bad_request(
-            "empty_phonemes",
-            "Phonemes cannot be empty",
-        ));
+        return bad("empty_phonemes", "Phonemes cannot be empty");
     }
-    validate_speed(req.speed)?;
+    let speed = req.speed.unwrap_or(1.0);
+    validate_speed(speed)?;
+    state
+        .config
+        .encode_phonemes(&req.phonemes)
+        .map_err(|e| ApiError::bad_request("invalid_phonemes", e.to_string()))?;
     let permit = Arc::clone(&state.permits)
         .try_acquire_owned()
         .map_err(|_| ApiError::busy())?;
     state
         .metrics
         .record_request("/dev/generate_from_phonemes", AudioFormat::Wav, false);
-    let in_flight = state.metrics.track_in_flight();
 
     let voice_expr = req.voice.unwrap_or_else(|| state.default_voice.clone());
-    let state_bg = Arc::clone(&state);
-    let speed = req.speed;
-    let ps = req.phonemes;
-
     let bytes = tokio::task::spawn_blocking(move || -> Result<Vec<u8>, ApiError> {
-        let (_guard, _permit) = (in_flight, permit);
-        let (_, pack) = state_bg
+        let _permit = permit;
+        let (_, pack) = state
             .voices
             .get(&voice_expr)
             .map_err(|e| ApiError::bad_request("invalid_voice", e.to_string()))?;
-        let ref_s = pack.style_for_len(ps.chars().count());
-        let out = state_bg
-            .infer_timed(&ps, ref_s, speed, || false)?
+        let ref_s = pack.style_for_len(req.phonemes.chars().count());
+        let out = state
+            .infer_timed(&req.phonemes, ref_s, speed, || false)?
             .expect("non-cancellable inference");
         let pcm = f32_to_i16(&out.audio, 1.0);
         Ok(encode_full(&pcm, AudioFormat::Wav)?)
     })
     .await??;
 
-    Ok((
-        StatusCode::OK,
-        [(header::CONTENT_TYPE, HeaderValue::from_static("audio/wav"))],
-        bytes,
-    )
-        .into_response())
+    Ok(([(header::CONTENT_TYPE, "audio/wav")], bytes).into_response())
 }
 
 async fn handle_voices(State(state): State<Arc<AppState>>) -> Json<serde_json::Value> {
@@ -860,21 +757,18 @@ async fn handle_health(State(state): State<Arc<AppState>>) -> Json<serde_json::V
 }
 
 async fn handle_metrics(State(state): State<Arc<AppState>>) -> Response {
+    state
+        .metrics
+        .in_flight
+        .set((MAX_CONCURRENT_SYNTH - state.permits.available_permits()) as i64);
     (
-        StatusCode::OK,
-        [(
-            header::CONTENT_TYPE,
-            HeaderValue::from_static(OPENMETRICS_CONTENT_TYPE),
-        )],
+        [(header::CONTENT_TYPE, OPENMETRICS_CONTENT_TYPE)],
         state.metrics.render(),
     )
         .into_response()
 }
 
 async fn shutdown_signal() {
-    let ctrl_c = async {
-        let _ = tokio::signal::ctrl_c().await;
-    };
     #[cfg(unix)]
     let terminate = async {
         if let Ok(mut sig) =
@@ -889,7 +783,7 @@ async fn shutdown_signal() {
     let terminate = std::future::pending::<()>();
 
     tokio::select! {
-        _ = ctrl_c => info!("Received SIGINT, shutting down gracefully"),
+        _ = tokio::signal::ctrl_c() => info!("Received SIGINT, shutting down gracefully"),
         _ = terminate => info!("Received SIGTERM, shutting down gracefully"),
     }
 }
@@ -930,4 +824,44 @@ pub async fn serve(state: Arc<AppState>, host: &str, port: u16) -> Result<()> {
         .with_graceful_shutdown(shutdown_signal())
         .await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validates_request_bounds_headers_and_errors() {
+        for ok in [0.25, 1.0, 4.0] {
+            assert!(validate_speed(ok).is_ok());
+        }
+        for bad in [0.0, -1.0, 0.24, 4.01, f32::NAN, f32::INFINITY] {
+            assert!(validate_speed(bad).is_err());
+        }
+        let req: SpeechRequest = serde_json::from_str(r#"{"input":"hi"}"#).unwrap();
+        assert_eq!(req.model, "kokoro");
+        assert_eq!(req.response_format, "mp3");
+        assert_eq!(req.speed, 1.0);
+        assert!(req.stream);
+
+        let hdrs = response_headers("audio/mpeg", Some("mp3"), true);
+        assert_eq!(hdrs[header::CONTENT_TYPE], "audio/mpeg");
+        assert_eq!(hdrs["x-accel-buffering"], "no");
+        assert_eq!(
+            hdrs[header::CONTENT_DISPOSITION],
+            "attachment; filename=speech.mp3"
+        );
+
+        assert_eq!(
+            ApiError::bad_request("bad", "x").into_response().status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            ApiError::busy().into_response().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        let m = ServerMetrics::default();
+        m.record_request("/v1/audio/speech", AudioFormat::Opus, true);
+        assert!(m.render().contains("murmur_requests_total"));
+    }
 }

@@ -61,13 +61,11 @@ pub fn is_supported_model_name(model: &str) -> bool {
 pub fn is_british(lang_code: Option<&str>, voice_expr: &str) -> bool {
     if let Some(raw) = lang_code.map(str::trim).filter(|s| !s.is_empty()) {
         let lower = raw.to_ascii_lowercase();
-        return lower == "b"
-            || lower == "en-gb"
-            || lower == "en_gb"
-            || lower == "gb"
+        return matches!(lower.as_str(), "b" | "en-gb" | "en_gb" | "gb")
             || lower.starts_with("british");
     }
-    VoiceManager::default_lang_code(voice_expr) == 'b'
+    let first = voice_expr.trim().split(['+', '-', ',', '(']).next();
+    map_openai_voice(first.unwrap_or_default()).starts_with(['b', 'B'])
 }
 
 fn is_valid_voice_name(name: &str) -> bool {
@@ -89,10 +87,6 @@ pub struct VoiceManager {
 }
 
 impl VoiceManager {
-    pub fn new(model_dir: PathBuf) -> Self {
-        Self::with_optional_model_dir(Some(model_dir))
-    }
-
     pub fn with_optional_model_dir(model_dir: Option<PathBuf>) -> Self {
         Self {
             model_dir,
@@ -103,23 +97,17 @@ impl VoiceManager {
     }
 
     pub fn list_voices(&self) -> Vec<String> {
-        let mut names = Vec::new();
-        let mut dirs = vec![self.cache_dir.clone()];
-        if let Some(ref md) = self.model_dir {
-            dirs.push(md.join("voices"));
-        }
-        for dir in dirs {
-            if let Ok(rd) = fs::read_dir(&dir) {
-                for entry in rd.flatten() {
-                    let path = entry.path();
-                    if path.extension().is_some_and(|e| e == "pt")
-                        && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
-                    {
-                        names.push(stem.to_string());
-                    }
-                }
-            }
-        }
+        let dirs = std::iter::once(self.cache_dir.clone())
+            .chain(self.model_dir.as_ref().map(|md| md.join("voices")));
+        let mut names: Vec<String> = dirs
+            .filter_map(|d| fs::read_dir(d).ok())
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                (p.extension()? == "pt").then(|| p.file_stem()?.to_str().map(str::to_string))?
+            })
+            .collect();
         names.sort();
         names.dedup();
         names
@@ -144,8 +132,7 @@ impl VoiceManager {
         }
         if let Err(e) = download_hf_file(DEFAULT_REPO_ID, &format!("voices/{voice}.pt"), &in_cache)
         {
-            let msg = e.to_string();
-            if msg.contains("HTTP 404") || msg.contains("404") {
+            if e.to_string().contains("HTTP 404") {
                 let mut m = self.missing.write();
                 if m.len() < 4096 {
                     m.insert(voice.to_string());
@@ -197,25 +184,20 @@ impl VoiceManager {
             return Ok((resolved_name, pack));
         }
 
-        let total_w: f32 = terms.iter().map(|t| t.weight).sum();
-        if total_w <= 0.0 {
-            bail!("voice expression has non-positive total weight: {expr:?}");
-        }
+        let total_w: f64 = terms.iter().map(|t| t.weight as f64).sum();
         let mut combined = vec![0.0f32; VOICE_PACK_ELEMS];
         let mut canonical_parts = Vec::with_capacity(terms.len());
         for (i, term) in terms.iter().enumerate() {
             let resolved_name = map_openai_voice(&term.name);
             let pack = self.load_single(resolved_name)?;
-            let scale = term.sign * (term.weight / total_w);
+            let scale = (term.sign as f64 * (term.weight as f64 / total_w)) as f32;
             for (dst, &src) in combined.iter_mut().zip(pack.data.iter()) {
                 *dst += src * scale;
             }
-            let op = if i == 0 {
-                ""
-            } else if term.sign >= 0.0 {
-                "+"
-            } else {
-                "-"
+            let op = match (i, term.sign >= 0.0) {
+                (0, _) => "",
+                (_, true) => "+",
+                (_, false) => "-",
             };
             canonical_parts.push(format!("{op}{resolved_name}({})", term.weight));
         }
@@ -226,17 +208,6 @@ impl VoiceManager {
                 data: Arc::from(combined),
             },
         ))
-    }
-
-    /// Infers default language code (`'a'` US English, `'b'` British English, etc.) from voice name.
-    pub fn default_lang_code(voice_expr: &str) -> char {
-        let first = voice_expr
-            .trim()
-            .split(['+', '-', ',', '('])
-            .next()
-            .unwrap_or("af_heart");
-        let mapped = map_openai_voice(first);
-        mapped.chars().next().unwrap_or('a').to_ascii_lowercase()
     }
 }
 
@@ -270,9 +241,6 @@ fn parse_voice_expr(expr: &str) -> Result<Vec<VoiceTerm>> {
         } else {
             (cur.clone(), 1.0f32)
         };
-        if name.is_empty() {
-            bail!("empty voice name in {expr:?}");
-        }
         terms.push(VoiceTerm { sign, name, weight });
         cur.clear();
         Ok(())
@@ -281,12 +249,8 @@ fn parse_voice_expr(expr: &str) -> Result<Vec<VoiceTerm>> {
     let mut in_paren = false;
     for ch in expr.chars() {
         match ch {
-            '(' => {
-                in_paren = true;
-                cur.push(ch);
-            }
-            ')' => {
-                in_paren = false;
+            '(' | ')' => {
+                in_paren = ch == '(';
                 cur.push(ch);
             }
             '+' | '-' if !in_paren => {
@@ -297,6 +261,9 @@ fn parse_voice_expr(expr: &str) -> Result<Vec<VoiceTerm>> {
         }
     }
     flush(&mut cur, sign, &mut terms)?;
+    if terms.len() > 16 {
+        bail!("voice expression has too many terms (max 16)");
+    }
     Ok(terms)
 }
 
@@ -319,6 +286,36 @@ mod tests {
         assert!(is_british(None, "coral")); // coral -> bf_emma
         assert!(!is_british(None, "af_heart"));
         assert!(!is_valid_voice_name("af_heart?foo=1"));
+        assert!(!is_valid_voice_name("../etc/passwd"));
+        assert!(!is_valid_voice_name(""));
         assert!(is_valid_voice_name("af_heart"));
+    }
+
+    #[test]
+    fn rejects_malformed_and_abusive_voice_expressions() {
+        for bad in [
+            "",
+            "+af_heart",
+            "af_heart+",
+            "af_heart+-af_sky",
+            "af_heart(1",
+            "af_heart()",
+            "af_heart(1)extra",
+            "af_heart(0)",
+            "af_heart(-1)",
+            "af_heart(NaN)",
+            "af_heart(inf)",
+            "af_heart(1+2)",
+            &vec!["af_heart"; 17].join("+"),
+        ] {
+            assert!(parse_voice_expr(bad).is_err(), "expected err for {bad:?}");
+        }
+        // Leading/missing name before parens parses as empty name and fails validation.
+        let empty = parse_voice_expr("(1)").unwrap();
+        assert!(!is_valid_voice_name(&empty[0].name));
+        // Large finite weights sum cleanly in f64 without overflowing to inf.
+        let big = parse_voice_expr("af_heart(1e38)+af_bella(1e38)").unwrap();
+        let total: f64 = big.iter().map(|t| t.weight as f64).sum();
+        assert!(total.is_finite() && (big[0].weight as f64 / total - 0.5).abs() < 1e-6);
     }
 }
