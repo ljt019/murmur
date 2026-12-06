@@ -9,10 +9,14 @@ use std::process::Command;
 // In both cases, generates typed host launch wrappers in $OUT_DIR/kernels.rs.
 
 fn main() {
-    println!("cargo:rerun-if-changed=build.rs");
-    println!("cargo:rerun-if-changed=../murmur-kernels/src");
-    println!("cargo:rerun-if-changed=../murmur-kernels/Cargo.toml");
-    println!("cargo:rerun-if-changed=../murmur-kernels/Cargo.lock");
+    for p in [
+        "build.rs",
+        "../murmur-kernels/src",
+        "../murmur-kernels/Cargo.toml",
+        "../murmur-kernels/Cargo.lock",
+    ] {
+        println!("cargo:rerun-if-changed={p}");
+    }
 
     let cuda = env::var_os("CARGO_FEATURE_CUDA").is_some();
     let rocm = env::var_os("CARGO_FEATURE_ROCM").is_some();
@@ -21,19 +25,30 @@ fn main() {
         "exactly one of features `cuda` or `rocm` must be enabled"
     );
 
+    let kernels_dir =
+        PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap()).join("../murmur-kernels");
+    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+
     if cuda {
-        println!("cargo:rerun-if-env-changed=MURMUR_CUDA_ARCHS");
-        println!("cargo:rerun-if-env-changed=CUDA_PTXAS");
-        println!("cargo:rerun-if-env-changed=CUDA_FATBINARY");
+        for v in ["MURMUR_CUDA_ARCHS", "CUDA_PTXAS", "CUDA_FATBINARY"] {
+            println!("cargo:rerun-if-env-changed={v}");
+        }
         // The CUDA driver and cuBLAS are loaded at run time by cudarc; nothing to link.
-        build_cuda_kernels();
+        build_cuda_kernels(&kernels_dir, &out_dir);
     } else {
-        println!("cargo:rerun-if-env-changed=MURMUR_ROCM_ARCH");
-        println!("cargo:rerun-if-env-changed=ROCM_PATH");
-        println!("cargo:rerun-if-env-changed=ROCM_LIB_DIRS");
+        for v in ["MURMUR_ROCM_ARCH", "ROCM_PATH", "ROCM_LIB_DIRS"] {
+            println!("cargo:rerun-if-env-changed={v}");
+        }
         link_rocm_libs();
-        build_rocm_kernels();
+        build_rocm_kernels(&kernels_dir, &out_dir);
     }
+}
+
+fn run(cmd: &mut Command, what: &str) {
+    let status = cmd
+        .status()
+        .unwrap_or_else(|e| panic!("failed to run {what}: {e}"));
+    assert!(status.success(), "{what} failed");
 }
 
 fn sanitize_inner_cargo_env(cmd: &mut Command) {
@@ -59,11 +74,7 @@ fn sanitize_inner_cargo_env(cmd: &mut Command) {
     }
 }
 
-fn build_cuda_kernels() {
-    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
-    let kernels_dir = manifest_dir.join("../murmur-kernels");
-    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
-
+fn build_cuda_kernels(kernels_dir: &Path, out_dir: &Path) {
     let archs: Vec<u32> = env::var("MURMUR_CUDA_ARCHS")
         .unwrap_or_else(|_| "86;89;120".to_string())
         .split([';', ',', ' '])
@@ -87,15 +98,12 @@ fn build_cuda_kernels() {
     if env::var("CARGO_OXIDE").is_err() {
         cmd.arg("oxide");
     }
-    cmd.arg("build").arg("--arch").arg("sm_86");
-    cmd.current_dir(&kernels_dir);
+    cmd.args(["build", "--arch", "sm_86"]);
+    cmd.current_dir(kernels_dir);
     sanitize_inner_cargo_env(&mut cmd);
     cmd.env("CARGO_TARGET_DIR", out_dir.join("kernels-target-sm86"));
     cmd.env("CUDA_OXIDE_PTX_DIR", &ptx_dir);
-    let status = cmd.status().unwrap_or_else(|e| {
-        panic!("failed to run `cargo oxide` ({e}); the Rust kernels need cuda-oxide's cargo-oxide, see flake.nix")
-    });
-    assert!(status.success(), "cargo oxide build failed for sm_86");
+    run(&mut cmd, "cargo oxide build (sm_86; see flake.nix)");
     let ptx = ptx_dir.join("murmur_kernels.ptx");
     assert!(ptx.exists(), "cargo oxide produced no {}", ptx.display());
 
@@ -115,15 +123,15 @@ fn build_cuda_kernels() {
     let mut images = Vec::new();
     for &arch in &archs {
         let cubin = out_dir.join(format!("murmur_kernels_sm{arch}.cubin"));
-        let status = Command::new(&ptxas)
-            .arg(format!("-arch=sm_{arch}"))
-            .arg("-O3")
-            .arg(&ptx)
-            .arg("-o")
-            .arg(&cubin)
-            .status()
-            .unwrap_or_else(|e| panic!("failed to run ptxas ({ptxas}): {e}"));
-        assert!(status.success(), "ptxas failed for sm_{arch}");
+        run(
+            Command::new(&ptxas)
+                .arg(format!("-arch=sm_{arch}"))
+                .arg("-O3")
+                .arg(&ptx)
+                .arg("-o")
+                .arg(&cubin),
+            &format!("ptxas ({ptxas}) for sm_{arch}"),
+        );
         images.push(format!(
             "--image3=kind=elf,sm={arch},file={}",
             cubin.display()
@@ -132,13 +140,13 @@ fn build_cuda_kernels() {
     images.push(format!("--image3=kind=ptx,sm=86,file={}", ptx.display()));
 
     let fatbin = out_dir.join("murmur_kernels.fatbin");
-    let status = Command::new(&fatbinary)
-        .arg("-64")
-        .arg(format!("--create={}", fatbin.display()))
-        .args(&images)
-        .status()
-        .unwrap_or_else(|e| panic!("failed to run fatbinary ({fatbinary}): {e}"));
-    assert!(status.success(), "fatbinary failed");
+    run(
+        Command::new(&fatbinary)
+            .arg("-64")
+            .arg(format!("--create={}", fatbin.display()))
+            .args(&images),
+        &format!("fatbinary ({fatbinary})"),
+    );
 
     let entries = parse_ptx_entries(&ptx);
     generate_kernel_stubs(&entries, &BTreeMap::new(), &out_dir.join("kernels.rs"));
@@ -157,10 +165,7 @@ fn link_rocm_libs() {
     println!("cargo:rustc-link-lib=rocblas");
 }
 
-fn build_rocm_kernels() {
-    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
-    let kernels_dir = manifest_dir.join("../murmur-kernels");
-    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+fn build_rocm_kernels(kernels_dir: &Path, out_dir: &Path) {
     let arch = env::var("MURMUR_ROCM_ARCH").unwrap_or_else(|_| "gfx1151".to_string());
     let target_dir = out_dir.join(format!("kernels-target-rocm-{arch}"));
 
@@ -177,7 +182,7 @@ fn build_rocm_kernels() {
         "-Z",
         "build-std=core",
     ]);
-    cmd.current_dir(&kernels_dir);
+    cmd.current_dir(kernels_dir);
     sanitize_inner_cargo_env(&mut cmd);
     cmd.env("RUSTC_BOOTSTRAP", "1");
     cmd.env("CARGO_TARGET_DIR", &target_dir);
@@ -186,13 +191,7 @@ fn build_rocm_kernels() {
         format!("-C target-cpu={arch} --emit=llvm-ir,link"),
     );
 
-    let status = cmd.status().unwrap_or_else(|e| {
-        panic!("failed to run cargo build for amdgcn-amd-amdhsa ({e}); see flake.nix .#rocm")
-    });
-    assert!(
-        status.success(),
-        "murmur-kernels ROCm build failed for {arch}"
-    );
+    run(&mut cmd, &format!("murmur-kernels ROCm build for {arch}"));
 
     let release_dir = target_dir.join("amdgcn-amd-amdhsa/release");
     let elf = release_dir.join("murmur_kernels.elf");
@@ -422,46 +421,29 @@ fn generate_kernel_stubs(
     for (name, params) in entries {
         let extra_lds = static_lds.get(name).copied().unwrap_or(0) as usize;
         let _ = writeln!(code, "\npub(crate) fn {name}(");
-        code.push_str("    grid: impl Into<Dim3>,\n");
-        code.push_str("    block: impl Into<Dim3>,\n");
-        code.push_str("    smem: usize,\n");
-        code.push_str("    stream: &Stream,\n");
+        code.push_str("    grid: impl Into<Dim3>,\n    block: impl Into<Dim3>,\n    smem: usize,\n    stream: &Stream,\n");
         for (i, ty) in params.iter().enumerate() {
-            let _ = writeln!(code, "    p{i}: {},", ty.rust_ty());
+            let _ = writeln!(code, "    mut p{i}: {},", ty.rust_ty());
         }
-        code.push_str(") -> anyhow::Result<()> {\n");
-        code.push_str("    static K: OnceLock<Kernel> = OnceLock::new();\n");
-        let _ = writeln!(code, "    let k = Kernel::cached(&K, {name:?})?;");
-        for (i, ty) in params.iter().enumerate() {
-            match ty {
-                ParamTy::Ptr => {
-                    let _ = writeln!(code, "    let mut a{i} = p{i}.0;");
-                }
-                ParamTy::I64 | ParamTy::I32 | ParamTy::F32 => {
-                    let _ = writeln!(code, "    let mut a{i} = p{i};");
-                }
-            }
-        }
-        code.push_str("    let mut args = [\n");
+        let _ = writeln!(
+            code,
+            ") -> anyhow::Result<()> {{\n    static K: OnceLock<Kernel> = OnceLock::new();\n    let k = Kernel::cached(&K, {name:?})?;\n    let mut args = ["
+        );
         for i in 0..params.len() {
             let _ = writeln!(
                 code,
-                "        std::ptr::from_mut(&mut a{i}).cast::<c_void>(),"
+                "        std::ptr::from_mut(&mut p{i}).cast::<c_void>(),"
             );
         }
-        code.push_str("    ];\n");
-        code.push_str(
-            "    // SAFETY: parameter count and ABI types match the compiled GPU entry.\n",
-        );
-        if extra_lds > 0 {
-            let _ = writeln!(
-                code,
-                "    unsafe {{ k.launch(grid, block, smem + {extra_lds}, stream, &mut args) }}"
-            );
+        let smem_expr = if extra_lds == 0 {
+            "smem".to_string()
         } else {
-            code.push_str("    unsafe { k.launch(grid, block, smem, stream, &mut args) }\n");
-        }
-        code.push_str("}\n");
+            format!("smem + {extra_lds}")
+        };
+        let _ = writeln!(
+            code,
+            "    ];\n    // SAFETY: parameter count and ABI types match the compiled GPU entry (`DevPtr` is `repr(transparent)`).\n    unsafe {{ k.launch(grid, block, {smem_expr}, stream, &mut args) }}\n}}"
+        );
     }
     std::fs::write(out, code).unwrap();
 }

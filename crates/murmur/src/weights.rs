@@ -102,13 +102,17 @@ pub struct AdainResBlk1dWeights {
     pub dim_out: usize,
 }
 
+pub struct ResBlock1Stage {
+    pub conv1: Conv1dLayer,
+    pub conv2: Conv1dLayer,
+    pub adain1: AdaInFc,
+    pub adain2: AdaInFc,
+    pub alpha1: DeviceBuf<f32>,
+    pub alpha2: DeviceBuf<f32>,
+}
+
 pub struct AdaInResBlock1Weights {
-    pub convs1: [Conv1dLayer; 3],
-    pub convs2: [Conv1dLayer; 3],
-    pub adain1: [AdaInFc; 3],
-    pub adain2: [AdaInFc; 3],
-    pub alpha1: [DeviceBuf<f32>; 3],
-    pub alpha2: [DeviceBuf<f32>; 3],
+    pub stages: [ResBlock1Stage; 3],
     pub channels: usize,
 }
 
@@ -304,303 +308,196 @@ fn pack_conv_transpose1d_weight(w: &[f32], c_in: usize, c_out: usize, kernel: us
     out
 }
 
-fn load_linear(
-    stream: &Stream,
-    map: &HashMap<String, PtTensor>,
-    prefix: &str,
-    quant: QuantMode,
-    has_bias: bool,
-) -> Result<LinearLayer> {
-    let w = get_t(map, &format!("{prefix}.weight"))?;
-    let (out_f, in_f) = (w.shape[0], w.shape[1]);
-    let bias = if has_bias {
-        Some(gpu::upload(
-            stream,
-            &get_t(map, &format!("{prefix}.bias"))?.data,
-        )?)
-    } else {
-        None
-    };
-    Ok(LinearLayer {
-        weight: upload_matrix(stream, &w.data, out_f, in_f, quant)?,
-        bias,
-    })
+fn try_array<T, const N: usize>(mut f: impl FnMut(usize) -> Result<T>) -> Result<[T; N]> {
+    let v: Vec<T> = (0..N).map(&mut f).collect::<Result<_>>()?;
+    v.try_into()
+        .map_err(|_| anyhow!("try_array length mismatch"))
 }
 
-#[allow(clippy::too_many_arguments)]
-fn load_wn_conv1d(
-    stream: &Stream,
-    map: &HashMap<String, PtTensor>,
-    prefix: &str,
-    stride: usize,
-    pad: usize,
-    dil: usize,
-    quant: QuantMode,
-    has_bias: bool,
-) -> Result<Conv1dLayer> {
-    let g = get_t(map, &format!("{prefix}.weight_g"))?;
-    let v = get_t(map, &format!("{prefix}.weight_v"))?;
-    let (c_out, c_in, kernel) = (v.shape[0], v.shape[1], v.shape[2]);
-    let folded = fold_weight_norm(g, v)?;
-    let packed = pack_conv1d_weight(&folded, c_out, c_in, kernel);
-    let bias = if has_bias {
-        Some(gpu::upload(
-            stream,
-            &get_t(map, &format!("{prefix}.bias"))?.data,
-        )?)
-    } else {
-        None
-    };
-    Ok(Conv1dLayer {
-        weight: upload_matrix(stream, &packed, c_out, kernel * c_in, quant)?,
-        bias,
-        c_in,
-        c_out,
-        kernel,
-        stride,
-        pad,
-        dil,
-    })
+struct Loader<'a> {
+    stream: &'a Stream,
+    map: &'a HashMap<String, PtTensor>,
 }
 
-fn load_plain_conv1d(
-    stream: &Stream,
-    map: &HashMap<String, PtTensor>,
-    prefix: &str,
-    stride: usize,
-    pad: usize,
-    dil: usize,
-    quant: QuantMode,
-) -> Result<Conv1dLayer> {
-    let w = get_t(map, &format!("{prefix}.weight"))?;
-    let (c_out, c_in, kernel) = (w.shape[0], w.shape[1], w.shape[2]);
-    let packed = pack_conv1d_weight(&w.data, c_out, c_in, kernel);
-    let bias = Some(gpu::upload(
-        stream,
-        &get_t(map, &format!("{prefix}.bias"))?.data,
-    )?);
-    Ok(Conv1dLayer {
-        weight: upload_matrix(stream, &packed, c_out, kernel * c_in, quant)?,
-        bias,
-        c_in,
-        c_out,
-        kernel,
-        stride,
-        pad,
-        dil,
-    })
-}
-
-fn load_wn_conv_transpose1d(
-    stream: &Stream,
-    map: &HashMap<String, PtTensor>,
-    prefix: &str,
-    stride: usize,
-    pad: usize,
-    quant: QuantMode,
-) -> Result<ConvTranspose1dLayer> {
-    let g = get_t(map, &format!("{prefix}.weight_g"))?;
-    let v = get_t(map, &format!("{prefix}.weight_v"))?;
-    let (c_in, c_out, kernel) = (v.shape[0], v.shape[1], v.shape[2]);
-    let folded = fold_weight_norm(g, v)?;
-    let packed = pack_conv_transpose1d_weight(&folded, c_in, c_out, kernel);
-    let bias = Some(gpu::upload(
-        stream,
-        &get_t(map, &format!("{prefix}.bias"))?.data,
-    )?);
-    Ok(ConvTranspose1dLayer {
-        weight: upload_matrix(stream, &packed, kernel * c_out, c_in, quant)?,
-        bias,
-        c_in,
-        c_out,
-        kernel,
-        stride,
-        pad,
-    })
-}
-
-fn load_bilstm(
-    stream: &Stream,
-    map: &HashMap<String, PtTensor>,
-    prefix: &str,
-) -> Result<BiLstmLayer> {
-    let w_ih_f = get_t(map, &format!("{prefix}.weight_ih_l0"))?;
-    let w_hh_f = get_t(map, &format!("{prefix}.weight_hh_l0"))?;
-    let b_ih_f = get_t(map, &format!("{prefix}.bias_ih_l0"))?;
-    let b_hh_f = get_t(map, &format!("{prefix}.bias_hh_l0"))?;
-    let w_ih_r = get_t(map, &format!("{prefix}.weight_ih_l0_reverse"))?;
-    let w_hh_r = get_t(map, &format!("{prefix}.weight_hh_l0_reverse"))?;
-    let b_ih_r = get_t(map, &format!("{prefix}.bias_ih_l0_reverse"))?;
-    let b_hh_r = get_t(map, &format!("{prefix}.bias_hh_l0_reverse"))?;
-
-    let bias_fwd: Vec<f32> = b_ih_f
-        .data
-        .iter()
-        .zip(&b_hh_f.data)
-        .map(|(a, b)| a + b)
-        .collect();
-    let bias_bwd: Vec<f32> = b_ih_r
-        .data
-        .iter()
-        .zip(&b_hh_r.data)
-        .map(|(a, b)| a + b)
-        .collect();
-
-    Ok(BiLstmLayer {
-        in_dim: w_ih_f.shape[1],
-        w_ih_fwd: gpu::upload(stream, &w_ih_f.data)?,
-        w_ih_bwd: gpu::upload(stream, &w_ih_r.data)?,
-        bias_fwd: gpu::upload(stream, &bias_fwd)?,
-        bias_bwd: gpu::upload(stream, &bias_bwd)?,
-        w_hh_fwd: gpu::upload(stream, &w_hh_f.data)?,
-        w_hh_bwd: gpu::upload(stream, &w_hh_r.data)?,
-    })
-}
-
-fn load_adain_fc(
-    stream: &Stream,
-    map: &HashMap<String, PtTensor>,
-    prefix: &str,
-) -> Result<AdaInFc> {
-    let w = get_t(map, &format!("{prefix}.fc.weight"))?;
-    let b = get_t(map, &format!("{prefix}.fc.bias"))?;
-    Ok(AdaInFc {
-        channels: b.data.len() / 2,
-        weight: gpu::upload(stream, &w.data)?,
-        bias: gpu::upload(stream, &b.data)?,
-    })
-}
-
-fn load_adain_resblk1d(
-    stream: &Stream,
-    map: &HashMap<String, PtTensor>,
-    prefix: &str,
-    upsample: bool,
-    quant: QuantMode,
-) -> Result<AdainResBlk1dWeights> {
-    let conv1 = load_wn_conv1d(
-        stream,
-        map,
-        &format!("{prefix}.conv1"),
-        1,
-        1,
-        1,
-        quant,
-        true,
-    )?;
-    let conv2 = load_wn_conv1d(
-        stream,
-        map,
-        &format!("{prefix}.conv2"),
-        1,
-        1,
-        1,
-        quant,
-        true,
-    )?;
-    let dim_in = conv1.c_in;
-    let dim_out = conv1.c_out;
-    let norm1 = load_adain_fc(stream, map, &format!("{prefix}.norm1"))?;
-    let norm2 = load_adain_fc(stream, map, &format!("{prefix}.norm2"))?;
-    let conv1x1 = if dim_in != dim_out {
-        // Shortcut 1x1 conv kept in FP32/BF16 (small, preserves skip path precision)
-        let sc_quant = match quant {
-            QuantMode::Int8 => QuantMode::Fp32,
-            other => other,
-        };
-        Some(load_wn_conv1d(
-            stream,
-            map,
-            &format!("{prefix}.conv1x1"),
-            1,
-            0,
-            1,
-            sc_quant,
-            false,
-        )?)
-    } else {
-        None
-    };
-    let pool = if upsample {
-        let g = get_t(map, &format!("{prefix}.pool.weight_g"))?;
-        let v = get_t(map, &format!("{prefix}.pool.weight_v"))?;
-        let b = get_t(map, &format!("{prefix}.pool.bias"))?;
-        let folded = fold_weight_norm(g, v)?;
-        Some((gpu::upload(stream, &folded)?, gpu::upload(stream, &b.data)?))
-    } else {
-        None
-    };
-    Ok(AdainResBlk1dWeights {
-        conv1,
-        conv2,
-        norm1,
-        norm2,
-        conv1x1,
-        pool,
-        upsample,
-        dim_in,
-        dim_out,
-    })
-}
-
-fn load_adain_resblock1(
-    stream: &Stream,
-    map: &HashMap<String, PtTensor>,
-    prefix: &str,
-    kernel_size: usize,
-    dilations: [usize; 3],
-    quant: QuantMode,
-) -> Result<AdaInResBlock1Weights> {
-    let mut convs1 = Vec::with_capacity(3);
-    let mut convs2 = Vec::with_capacity(3);
-    let mut adain1 = Vec::with_capacity(3);
-    let mut adain2 = Vec::with_capacity(3);
-    let mut alpha1 = Vec::with_capacity(3);
-    let mut alpha2 = Vec::with_capacity(3);
-    for (i, &d) in dilations.iter().enumerate() {
-        let p1 = (kernel_size * d - d) / 2;
-        let p2 = (kernel_size - 1) / 2;
-        convs1.push(load_wn_conv1d(
-            stream,
-            map,
-            &format!("{prefix}.convs1.{i}"),
-            1,
-            p1,
-            d,
-            quant,
-            true,
-        )?);
-        convs2.push(load_wn_conv1d(
-            stream,
-            map,
-            &format!("{prefix}.convs2.{i}"),
-            1,
-            p2,
-            1,
-            quant,
-            true,
-        )?);
-        adain1.push(load_adain_fc(stream, map, &format!("{prefix}.adain1.{i}"))?);
-        adain2.push(load_adain_fc(stream, map, &format!("{prefix}.adain2.{i}"))?);
-        alpha1.push(gpu::upload(
-            stream,
-            &get_t(map, &format!("{prefix}.alpha1.{i}"))?.data,
-        )?);
-        alpha2.push(gpu::upload(
-            stream,
-            &get_t(map, &format!("{prefix}.alpha2.{i}"))?.data,
-        )?);
+impl<'a> Loader<'a> {
+    fn get(&self, key: &str) -> Result<&'a PtTensor> {
+        get_t(self.map, key)
     }
-    let channels = convs1[0].c_in;
-    Ok(AdaInResBlock1Weights {
-        convs1: convs1.try_into().ok().unwrap(),
-        convs2: convs2.try_into().ok().unwrap(),
-        adain1: adain1.try_into().ok().unwrap(),
-        adain2: adain2.try_into().ok().unwrap(),
-        alpha1: alpha1.try_into().ok().unwrap(),
-        alpha2: alpha2.try_into().ok().unwrap(),
-        channels,
-    })
+
+    fn up(&self, key: &str) -> Result<DeviceBuf<f32>> {
+        gpu::upload(self.stream, &self.get(key)?.data)
+    }
+
+    fn bias(&self, prefix: &str, has_bias: bool) -> Result<Option<DeviceBuf<f32>>> {
+        has_bias
+            .then(|| self.up(&format!("{prefix}.bias")))
+            .transpose()
+    }
+
+    fn folded(&self, prefix: &str) -> Result<(&'a PtTensor, Vec<f32>)> {
+        let g = self.get(&format!("{prefix}.weight_g"))?;
+        let v = self.get(&format!("{prefix}.weight_v"))?;
+        Ok((v, fold_weight_norm(g, v)?))
+    }
+
+    fn linear(&self, prefix: &str, quant: QuantMode, has_bias: bool) -> Result<LinearLayer> {
+        let w = self.get(&format!("{prefix}.weight"))?;
+        Ok(LinearLayer {
+            weight: upload_matrix(self.stream, &w.data, w.shape[0], w.shape[1], quant)?,
+            bias: self.bias(prefix, has_bias)?,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn conv1d(
+        &self,
+        prefix: &str,
+        stride: usize,
+        pad: usize,
+        dil: usize,
+        quant: QuantMode,
+        weight_norm: bool,
+        has_bias: bool,
+    ) -> Result<Conv1dLayer> {
+        let (shape, packed) = if weight_norm {
+            let (v, folded) = self.folded(prefix)?;
+            (
+                v.shape.as_slice(),
+                pack_conv1d_weight(&folded, v.shape[0], v.shape[1], v.shape[2]),
+            )
+        } else {
+            let w = self.get(&format!("{prefix}.weight"))?;
+            (
+                w.shape.as_slice(),
+                pack_conv1d_weight(&w.data, w.shape[0], w.shape[1], w.shape[2]),
+            )
+        };
+        let (c_out, c_in, kernel) = (shape[0], shape[1], shape[2]);
+        Ok(Conv1dLayer {
+            weight: upload_matrix(self.stream, &packed, c_out, kernel * c_in, quant)?,
+            bias: self.bias(prefix, has_bias)?,
+            c_in,
+            c_out,
+            kernel,
+            stride,
+            pad,
+            dil,
+        })
+    }
+
+    fn conv_transpose1d(
+        &self,
+        prefix: &str,
+        stride: usize,
+        pad: usize,
+        quant: QuantMode,
+    ) -> Result<ConvTranspose1dLayer> {
+        let (v, folded) = self.folded(prefix)?;
+        let (c_in, c_out, kernel) = (v.shape[0], v.shape[1], v.shape[2]);
+        let packed = pack_conv_transpose1d_weight(&folded, c_in, c_out, kernel);
+        Ok(ConvTranspose1dLayer {
+            weight: upload_matrix(self.stream, &packed, kernel * c_out, c_in, quant)?,
+            bias: self.bias(prefix, true)?,
+            c_in,
+            c_out,
+            kernel,
+            stride,
+            pad,
+        })
+    }
+
+    fn bilstm(&self, prefix: &str) -> Result<BiLstmLayer> {
+        let sum_bias = |suffix: &str| -> Result<DeviceBuf<f32>> {
+            let a = self.get(&format!("{prefix}.bias_ih_{suffix}"))?;
+            let b = self.get(&format!("{prefix}.bias_hh_{suffix}"))?;
+            let summed: Vec<f32> = a.data.iter().zip(&b.data).map(|(x, y)| x + y).collect();
+            gpu::upload(self.stream, &summed)
+        };
+        let w_ih_f = self.get(&format!("{prefix}.weight_ih_l0"))?;
+        Ok(BiLstmLayer {
+            in_dim: w_ih_f.shape[1],
+            w_ih_fwd: gpu::upload(self.stream, &w_ih_f.data)?,
+            w_ih_bwd: self.up(&format!("{prefix}.weight_ih_l0_reverse"))?,
+            bias_fwd: sum_bias("l0")?,
+            bias_bwd: sum_bias("l0_reverse")?,
+            w_hh_fwd: self.up(&format!("{prefix}.weight_hh_l0"))?,
+            w_hh_bwd: self.up(&format!("{prefix}.weight_hh_l0_reverse"))?,
+        })
+    }
+
+    fn adain_fc(&self, prefix: &str) -> Result<AdaInFc> {
+        let b = self.get(&format!("{prefix}.fc.bias"))?;
+        Ok(AdaInFc {
+            channels: b.data.len() / 2,
+            weight: self.up(&format!("{prefix}.fc.weight"))?,
+            bias: gpu::upload(self.stream, &b.data)?,
+        })
+    }
+
+    fn adain_resblk1d(
+        &self,
+        prefix: &str,
+        upsample: bool,
+        quant: QuantMode,
+    ) -> Result<AdainResBlk1dWeights> {
+        let conv1 = self.conv1d(&format!("{prefix}.conv1"), 1, 1, 1, quant, true, true)?;
+        let conv2 = self.conv1d(&format!("{prefix}.conv2"), 1, 1, 1, quant, true, true)?;
+        let (dim_in, dim_out) = (conv1.c_in, conv1.c_out);
+        let conv1x1 = if dim_in != dim_out {
+            // Shortcut 1x1 conv kept in FP32/BF16 (small, preserves skip path precision)
+            let sc_quant = match quant {
+                QuantMode::Int8 => QuantMode::Fp32,
+                other => other,
+            };
+            Some(self.conv1d(&format!("{prefix}.conv1x1"), 1, 0, 1, sc_quant, true, false)?)
+        } else {
+            None
+        };
+        let pool = if upsample {
+            let (_, folded) = self.folded(&format!("{prefix}.pool"))?;
+            Some((
+                gpu::upload(self.stream, &folded)?,
+                self.up(&format!("{prefix}.pool.bias"))?,
+            ))
+        } else {
+            None
+        };
+        Ok(AdainResBlk1dWeights {
+            conv1,
+            conv2,
+            norm1: self.adain_fc(&format!("{prefix}.norm1"))?,
+            norm2: self.adain_fc(&format!("{prefix}.norm2"))?,
+            conv1x1,
+            pool,
+            upsample,
+            dim_in,
+            dim_out,
+        })
+    }
+
+    fn adain_resblock1(
+        &self,
+        prefix: &str,
+        kernel_size: usize,
+        quant: QuantMode,
+    ) -> Result<AdaInResBlock1Weights> {
+        const DILATIONS: [usize; 3] = [1, 3, 5];
+        let stages = try_array(|i| {
+            let d = DILATIONS[i];
+            let p1 = (kernel_size * d - d) / 2;
+            let p2 = (kernel_size - 1) / 2;
+            Ok(ResBlock1Stage {
+                conv1: self.conv1d(&format!("{prefix}.convs1.{i}"), 1, p1, d, quant, true, true)?,
+                conv2: self.conv1d(&format!("{prefix}.convs2.{i}"), 1, p2, 1, quant, true, true)?,
+                adain1: self.adain_fc(&format!("{prefix}.adain1.{i}"))?,
+                adain2: self.adain_fc(&format!("{prefix}.adain2.{i}"))?,
+                alpha1: self.up(&format!("{prefix}.alpha1.{i}"))?,
+                alpha2: self.up(&format!("{prefix}.alpha2.{i}"))?,
+            })
+        })?;
+        let channels = stages[0].conv1.c_in;
+        Ok(AdaInResBlock1Weights { stages, channels })
+    }
 }
 
 impl KokoroWeights {
@@ -610,260 +507,145 @@ impl KokoroWeights {
         let free_before = gpu::mem_info().map(|(free, _)| free).unwrap_or(0);
         let map = load_kokoro_checkpoint(&pth)
             .with_context(|| format!("loading checkpoint {}", pth.display()))?;
+        let l = Loader { stream, map: &map };
 
         // Keep frontend prosody & alignment (ALBERT, TextEncoder, Duration/F0/N Predictor)
         // in FP32 so durations, timestamps, and F0/SineGen phase are bit-identical across
         // all precisions; quantize the heavy Decoder + ISTFTNet Generator (>95% of FLOPs).
-        let albert_q = QuantMode::Fp32;
-        let prosody_q = QuantMode::Fp32;
-        let heavy_q = quant;
+        let (albert_q, prosody_q, heavy_q) = (QuantMode::Fp32, QuantMode::Fp32, quant);
 
-        let type_emb_all = get_t(&map, "bert.embeddings.token_type_embeddings.weight")?;
+        let bert_layer = "bert.encoder.albert_layer_groups.0.albert_layers.0";
+        let type_emb_all = l.get("bert.embeddings.token_type_embeddings.weight")?;
         let bert = AlbertWeights {
-            word_emb: gpu::upload(stream, &get_t(&map, "bert.embeddings.word_embeddings.weight")?.data)?,
-            pos_emb: gpu::upload(stream, &get_t(&map, "bert.embeddings.position_embeddings.weight")?.data)?,
+            word_emb: l.up("bert.embeddings.word_embeddings.weight")?,
+            pos_emb: l.up("bert.embeddings.position_embeddings.weight")?,
             type_emb0: gpu::upload(stream, &type_emb_all.data[..128])?,
-            emb_ln_w: gpu::upload(stream, &get_t(&map, "bert.embeddings.LayerNorm.weight")?.data)?,
-            emb_ln_b: gpu::upload(stream, &get_t(&map, "bert.embeddings.LayerNorm.bias")?.data)?,
-            map_in: load_linear(stream, &map, "bert.encoder.embedding_hidden_mapping_in", QuantMode::Fp32, true)?,
-            q_proj: load_linear(stream, &map, "bert.encoder.albert_layer_groups.0.albert_layers.0.attention.query", albert_q, true)?,
-            k_proj: load_linear(stream, &map, "bert.encoder.albert_layer_groups.0.albert_layers.0.attention.key", albert_q, true)?,
-            v_proj: load_linear(stream, &map, "bert.encoder.albert_layer_groups.0.albert_layers.0.attention.value", albert_q, true)?,
-            o_proj: load_linear(stream, &map, "bert.encoder.albert_layer_groups.0.albert_layers.0.attention.dense", albert_q, true)?,
-            attn_ln_w: gpu::upload(stream, &get_t(&map, "bert.encoder.albert_layer_groups.0.albert_layers.0.attention.LayerNorm.weight")?.data)?,
-            attn_ln_b: gpu::upload(stream, &get_t(&map, "bert.encoder.albert_layer_groups.0.albert_layers.0.attention.LayerNorm.bias")?.data)?,
-            ffn: load_linear(stream, &map, "bert.encoder.albert_layer_groups.0.albert_layers.0.ffn", albert_q, true)?,
-            ffn_out: load_linear(stream, &map, "bert.encoder.albert_layer_groups.0.albert_layers.0.ffn_output", albert_q, true)?,
-            full_ln_w: gpu::upload(stream, &get_t(&map, "bert.encoder.albert_layer_groups.0.albert_layers.0.full_layer_layer_norm.weight")?.data)?,
-            full_ln_b: gpu::upload(stream, &get_t(&map, "bert.encoder.albert_layer_groups.0.albert_layers.0.full_layer_layer_norm.bias")?.data)?,
+            emb_ln_w: l.up("bert.embeddings.LayerNorm.weight")?,
+            emb_ln_b: l.up("bert.embeddings.LayerNorm.bias")?,
+            map_in: l.linear(
+                "bert.encoder.embedding_hidden_mapping_in",
+                QuantMode::Fp32,
+                true,
+            )?,
+            q_proj: l.linear(&format!("{bert_layer}.attention.query"), albert_q, true)?,
+            k_proj: l.linear(&format!("{bert_layer}.attention.key"), albert_q, true)?,
+            v_proj: l.linear(&format!("{bert_layer}.attention.value"), albert_q, true)?,
+            o_proj: l.linear(&format!("{bert_layer}.attention.dense"), albert_q, true)?,
+            attn_ln_w: l.up(&format!("{bert_layer}.attention.LayerNorm.weight"))?,
+            attn_ln_b: l.up(&format!("{bert_layer}.attention.LayerNorm.bias"))?,
+            ffn: l.linear(&format!("{bert_layer}.ffn"), albert_q, true)?,
+            ffn_out: l.linear(&format!("{bert_layer}.ffn_output"), albert_q, true)?,
+            full_ln_w: l.up(&format!("{bert_layer}.full_layer_layer_norm.weight"))?,
+            full_ln_b: l.up(&format!("{bert_layer}.full_layer_layer_norm.bias"))?,
             num_layers: 12,
         };
 
-        let bert_encoder = load_linear(stream, &map, "bert_encoder", QuantMode::Fp32, true)?;
+        let bert_encoder = l.linear("bert_encoder", QuantMode::Fp32, true)?;
 
         let text_encoder = TextEncoderWeights {
-            embedding: gpu::upload(stream, &get_t(&map, "text_encoder.embedding.weight")?.data)?,
-            cnn_conv: [
-                load_wn_conv1d(
-                    stream,
-                    &map,
-                    "text_encoder.cnn.0.0",
+            embedding: l.up("text_encoder.embedding.weight")?,
+            cnn_conv: try_array(|i| {
+                l.conv1d(
+                    &format!("text_encoder.cnn.{i}.0"),
                     1,
                     2,
                     1,
                     prosody_q,
                     true,
-                )?,
-                load_wn_conv1d(
-                    stream,
-                    &map,
-                    "text_encoder.cnn.1.0",
-                    1,
-                    2,
-                    1,
-                    prosody_q,
                     true,
-                )?,
-                load_wn_conv1d(
-                    stream,
-                    &map,
-                    "text_encoder.cnn.2.0",
-                    1,
-                    2,
-                    1,
-                    prosody_q,
-                    true,
-                )?,
-            ],
-            cnn_ln_gamma: [
-                gpu::upload(stream, &get_t(&map, "text_encoder.cnn.0.1.gamma")?.data)?,
-                gpu::upload(stream, &get_t(&map, "text_encoder.cnn.1.1.gamma")?.data)?,
-                gpu::upload(stream, &get_t(&map, "text_encoder.cnn.2.1.gamma")?.data)?,
-            ],
-            cnn_ln_beta: [
-                gpu::upload(stream, &get_t(&map, "text_encoder.cnn.0.1.beta")?.data)?,
-                gpu::upload(stream, &get_t(&map, "text_encoder.cnn.1.1.beta")?.data)?,
-                gpu::upload(stream, &get_t(&map, "text_encoder.cnn.2.1.beta")?.data)?,
-            ],
-            lstm: load_bilstm(stream, &map, "text_encoder.lstm")?,
+                )
+            })?,
+            cnn_ln_gamma: try_array(|i| l.up(&format!("text_encoder.cnn.{i}.1.gamma")))?,
+            cnn_ln_beta: try_array(|i| l.up(&format!("text_encoder.cnn.{i}.1.beta")))?,
+            lstm: l.bilstm("text_encoder.lstm")?,
         };
 
         let predictor = PredictorWeights {
-            dur_lstms: [
-                load_bilstm(stream, &map, "predictor.text_encoder.lstms.0")?,
-                load_bilstm(stream, &map, "predictor.text_encoder.lstms.2")?,
-                load_bilstm(stream, &map, "predictor.text_encoder.lstms.4")?,
-            ],
-            dur_norms: [
-                load_adain_fc(stream, &map, "predictor.text_encoder.lstms.1")?,
-                load_adain_fc(stream, &map, "predictor.text_encoder.lstms.3")?,
-                load_adain_fc(stream, &map, "predictor.text_encoder.lstms.5")?,
-            ],
-            lstm: load_bilstm(stream, &map, "predictor.lstm")?,
-            duration_proj: load_linear(
-                stream,
-                &map,
+            dur_lstms: try_array(|i| l.bilstm(&format!("predictor.text_encoder.lstms.{}", 2 * i)))?,
+            dur_norms: try_array(|i| {
+                l.adain_fc(&format!("predictor.text_encoder.lstms.{}", 2 * i + 1))
+            })?,
+            lstm: l.bilstm("predictor.lstm")?,
+            duration_proj: l.linear(
                 "predictor.duration_proj.linear_layer",
                 QuantMode::Fp32,
                 true,
             )?,
-            shared: load_bilstm(stream, &map, "predictor.shared")?,
-            f0_blocks: [
-                load_adain_resblk1d(stream, &map, "predictor.F0.0", false, prosody_q)?,
-                load_adain_resblk1d(stream, &map, "predictor.F0.1", true, prosody_q)?,
-                load_adain_resblk1d(stream, &map, "predictor.F0.2", false, prosody_q)?,
-            ],
-            n_blocks: [
-                load_adain_resblk1d(stream, &map, "predictor.N.0", false, prosody_q)?,
-                load_adain_resblk1d(stream, &map, "predictor.N.1", true, prosody_q)?,
-                load_adain_resblk1d(stream, &map, "predictor.N.2", false, prosody_q)?,
-            ],
-            f0_proj_w: gpu::upload(stream, &get_t(&map, "predictor.F0_proj.weight")?.data)?,
-            f0_proj_b: gpu::upload(stream, &get_t(&map, "predictor.F0_proj.bias")?.data)?,
-            n_proj_w: gpu::upload(stream, &get_t(&map, "predictor.N_proj.weight")?.data)?,
-            n_proj_b: gpu::upload(stream, &get_t(&map, "predictor.N_proj.bias")?.data)?,
+            shared: l.bilstm("predictor.shared")?,
+            f0_blocks: try_array(|i| {
+                l.adain_resblk1d(&format!("predictor.F0.{i}"), i == 1, prosody_q)
+            })?,
+            n_blocks: try_array(|i| {
+                l.adain_resblk1d(&format!("predictor.N.{i}"), i == 1, prosody_q)
+            })?,
+            f0_proj_w: l.up("predictor.F0_proj.weight")?,
+            f0_proj_b: l.up("predictor.F0_proj.bias")?,
+            n_proj_w: l.up("predictor.N_proj.weight")?,
+            n_proj_b: l.up("predictor.N_proj.bias")?,
         };
 
-        let f0_conv_w = fold_weight_norm(
-            get_t(&map, "decoder.F0_conv.weight_g")?,
-            get_t(&map, "decoder.F0_conv.weight_v")?,
-        )?;
-        let n_conv_w = fold_weight_norm(
-            get_t(&map, "decoder.N_conv.weight_g")?,
-            get_t(&map, "decoder.N_conv.weight_v")?,
-        )?;
-        let asr_res_w = fold_weight_norm(
-            get_t(&map, "decoder.asr_res.0.weight_g")?,
-            get_t(&map, "decoder.asr_res.0.weight_v")?,
-        )?;
-        let conv_post_folded = fold_weight_norm(
-            get_t(&map, "decoder.generator.conv_post.weight_g")?,
-            get_t(&map, "decoder.generator.conv_post.weight_v")?,
-        )?;
+        let (_, f0_conv_w) = l.folded("decoder.F0_conv")?;
+        let (_, n_conv_w) = l.folded("decoder.N_conv")?;
+        let (_, asr_res_w) = l.folded("decoder.asr_res.0")?;
+        let (_, conv_post_folded) = l.folded("decoder.generator.conv_post")?;
         let conv_post_packed = pack_conv1d_weight(&conv_post_folded, 22, 128, 7);
 
         let generator = GeneratorWeights {
-            m_source_w: gpu::upload(
-                stream,
-                &get_t(&map, "decoder.generator.m_source.l_linear.weight")?.data,
-            )?,
-            m_source_b: gpu::upload(
-                stream,
-                &get_t(&map, "decoder.generator.m_source.l_linear.bias")?.data,
-            )?,
+            m_source_w: l.up("decoder.generator.m_source.l_linear.weight")?,
+            m_source_b: l.up("decoder.generator.m_source.l_linear.bias")?,
             ups: [
-                load_wn_conv_transpose1d(stream, &map, "decoder.generator.ups.0", 10, 5, heavy_q)?,
-                load_wn_conv_transpose1d(stream, &map, "decoder.generator.ups.1", 6, 3, heavy_q)?,
+                l.conv_transpose1d("decoder.generator.ups.0", 10, 5, heavy_q)?,
+                l.conv_transpose1d("decoder.generator.ups.1", 6, 3, heavy_q)?,
             ],
             noise_convs: [
-                load_plain_conv1d(
-                    stream,
-                    &map,
+                l.conv1d(
                     "decoder.generator.noise_convs.0",
                     6,
                     3,
                     1,
                     QuantMode::Fp32,
+                    false,
+                    true,
                 )?,
-                load_plain_conv1d(
-                    stream,
-                    &map,
+                l.conv1d(
                     "decoder.generator.noise_convs.1",
                     1,
                     0,
                     1,
                     QuantMode::Fp32,
+                    false,
+                    true,
                 )?,
             ],
-            noise_res: [
-                load_adain_resblock1(
-                    stream,
-                    &map,
-                    "decoder.generator.noise_res.0",
-                    7,
-                    [1, 3, 5],
+            noise_res: try_array(|i| {
+                l.adain_resblock1(
+                    &format!("decoder.generator.noise_res.{i}"),
+                    [7, 11][i],
                     heavy_q,
-                )?,
-                load_adain_resblock1(
-                    stream,
-                    &map,
-                    "decoder.generator.noise_res.1",
-                    11,
-                    [1, 3, 5],
+                )
+            })?,
+            resblocks: try_array(|i| {
+                l.adain_resblock1(
+                    &format!("decoder.generator.resblocks.{i}"),
+                    [3, 7, 11][i % 3],
                     heavy_q,
-                )?,
-            ],
-            resblocks: [
-                load_adain_resblock1(
-                    stream,
-                    &map,
-                    "decoder.generator.resblocks.0",
-                    3,
-                    [1, 3, 5],
-                    heavy_q,
-                )?,
-                load_adain_resblock1(
-                    stream,
-                    &map,
-                    "decoder.generator.resblocks.1",
-                    7,
-                    [1, 3, 5],
-                    heavy_q,
-                )?,
-                load_adain_resblock1(
-                    stream,
-                    &map,
-                    "decoder.generator.resblocks.2",
-                    11,
-                    [1, 3, 5],
-                    heavy_q,
-                )?,
-                load_adain_resblock1(
-                    stream,
-                    &map,
-                    "decoder.generator.resblocks.3",
-                    3,
-                    [1, 3, 5],
-                    heavy_q,
-                )?,
-                load_adain_resblock1(
-                    stream,
-                    &map,
-                    "decoder.generator.resblocks.4",
-                    7,
-                    [1, 3, 5],
-                    heavy_q,
-                )?,
-                load_adain_resblock1(
-                    stream,
-                    &map,
-                    "decoder.generator.resblocks.5",
-                    11,
-                    [1, 3, 5],
-                    heavy_q,
-                )?,
-            ],
+                )
+            })?,
             conv_post_w: gpu::upload(stream, &conv_post_packed)?,
-            conv_post_b: gpu::upload(
-                stream,
-                &get_t(&map, "decoder.generator.conv_post.bias")?.data,
-            )?,
+            conv_post_b: l.up("decoder.generator.conv_post.bias")?,
         };
 
         let decoder = DecoderWeights {
-            encode: load_adain_resblk1d(stream, &map, "decoder.encode", false, heavy_q)?,
-            decode: [
-                load_adain_resblk1d(stream, &map, "decoder.decode.0", false, heavy_q)?,
-                load_adain_resblk1d(stream, &map, "decoder.decode.1", false, heavy_q)?,
-                load_adain_resblk1d(stream, &map, "decoder.decode.2", false, heavy_q)?,
-                load_adain_resblk1d(stream, &map, "decoder.decode.3", true, heavy_q)?,
-            ],
+            encode: l.adain_resblk1d("decoder.encode", false, heavy_q)?,
+            decode: try_array(|i| {
+                l.adain_resblk1d(&format!("decoder.decode.{i}"), i == 3, heavy_q)
+            })?,
             f0_conv_w: gpu::upload(stream, &f0_conv_w)?,
-            f0_conv_b: gpu::upload(stream, &get_t(&map, "decoder.F0_conv.bias")?.data)?,
+            f0_conv_b: l.up("decoder.F0_conv.bias")?,
             n_conv_w: gpu::upload(stream, &n_conv_w)?,
-            n_conv_b: gpu::upload(stream, &get_t(&map, "decoder.N_conv.bias")?.data)?,
+            n_conv_b: l.up("decoder.N_conv.bias")?,
             asr_res_w: gpu::upload(stream, &asr_res_w)?,
-            asr_res_b: gpu::upload(stream, &get_t(&map, "decoder.asr_res.0.bias")?.data)?,
+            asr_res_b: l.up("decoder.asr_res.0.bias")?,
             generator,
         };
 

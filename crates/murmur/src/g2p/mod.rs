@@ -34,17 +34,14 @@ pub struct PhonemeChunk {
 fn g2p_for_dialect(british: bool) -> &'static G2p {
     static US: OnceLock<G2p> = OnceLock::new();
     static GB: OnceLock<G2p> = OnceLock::new();
-    if british {
-        GB.get_or_init(|| {
-            G2p::new(Dialect::British, OovFallback::Neural)
-                .expect("initialize embedded British G2P")
-        })
+    let (slot, dialect) = if british {
+        (&GB, Dialect::British)
     } else {
-        US.get_or_init(|| {
-            G2p::new(Dialect::American, OovFallback::Neural)
-                .expect("initialize embedded American G2P")
-        })
-    }
+        (&US, Dialect::American)
+    };
+    slot.get_or_init(|| {
+        G2p::new(dialect, OovFallback::Neural).expect("initialize embedded English G2P")
+    })
 }
 
 /// Eagerly parses the embedded G2P lexicon and neural fallback weights so the first HTTP request
@@ -75,10 +72,10 @@ pub fn g2p_english(text: &str, british: bool, norm_opts: &NormalizationOptions) 
         .collect()
 }
 
-pub fn tokens_to_ps(tokens: &[MToken]) -> String {
+fn join_tokens(tokens: &[MToken], field: impl Fn(&MToken) -> &str) -> String {
     let mut s = String::new();
     for t in tokens {
-        s.push_str(&t.phonemes);
+        s.push_str(field(t));
         if t.whitespace {
             s.push(' ');
         }
@@ -86,15 +83,12 @@ pub fn tokens_to_ps(tokens: &[MToken]) -> String {
     s.trim().to_string()
 }
 
+pub fn tokens_to_ps(tokens: &[MToken]) -> String {
+    join_tokens(tokens, |t| &t.phonemes)
+}
+
 pub fn tokens_to_text(tokens: &[MToken]) -> String {
-    let mut s = String::new();
-    for t in tokens {
-        s.push_str(&t.text);
-        if t.whitespace {
-            s.push(' ');
-        }
-    }
-    s.trim().to_string()
+    join_tokens(tokens, |t| &t.text)
 }
 
 fn waterfall_last(tokens: &[MToken], next_count: usize) -> usize {
@@ -123,39 +117,35 @@ fn waterfall_last(tokens: &[MToken], next_count: usize) -> usize {
 
 /// Pushes a non-empty chunk while guaranteeing `phonemes.chars().count() <= MAX_PHONEMES` and
 /// keeping `tokens` aligned with `phonemes` (even if a single OOV token exceeds `MAX_PHONEMES`).
-fn push_chunk(chunks: &mut Vec<PhonemeChunk>, mut tokens: Vec<MToken>) {
-    let ps = tokens_to_ps(&tokens);
+fn push_chunk(chunks: &mut Vec<PhonemeChunk>, tokens: Vec<MToken>) {
+    let mut ps = tokens_to_ps(&tokens);
     if ps.is_empty() {
         return;
     }
-    if ps.chars().count() <= MAX_PHONEMES {
-        chunks.push(PhonemeChunk {
-            graphemes: tokens_to_text(&tokens),
-            phonemes: ps,
-            tokens,
-        });
-        return;
-    }
-    // Trim tokens in lockstep with MAX_PHONEMES so timestamps remain aligned with audio.
-    let mut kept = Vec::new();
-    let mut used = 0usize;
-    for mut t in tokens.drain(..) {
-        let ph_len = t.phonemes.chars().count();
-        let ws = usize::from(t.whitespace);
-        if used + ph_len <= MAX_PHONEMES {
-            used += ph_len + ws;
-            kept.push(t);
-        } else if kept.is_empty() {
-            // Single oversized token: clamp its own phonemes so the engine never receives >510.
-            t.phonemes = t.phonemes.chars().take(MAX_PHONEMES).collect();
-            t.whitespace = false;
-            kept.push(t);
-            break;
-        } else {
-            break;
+    let kept = if ps.chars().count() <= MAX_PHONEMES {
+        tokens
+    } else {
+        // Trim tokens in lockstep with MAX_PHONEMES so timestamps remain aligned with audio.
+        let mut kept = Vec::new();
+        let mut used = 0usize;
+        for mut t in tokens {
+            let ph_len = t.phonemes.chars().count();
+            if used + ph_len <= MAX_PHONEMES {
+                used += ph_len + usize::from(t.whitespace);
+                kept.push(t);
+            } else {
+                if kept.is_empty() {
+                    // Single oversized token: clamp its own phonemes so the engine never receives >510.
+                    t.phonemes = t.phonemes.chars().take(MAX_PHONEMES).collect();
+                    t.whitespace = false;
+                    kept.push(t);
+                }
+                break;
+            }
         }
-    }
-    let ps = tokens_to_ps(&kept);
+        ps = tokens_to_ps(&kept);
+        kept
+    };
     if !ps.is_empty() {
         chunks.push(PhonemeChunk {
             graphemes: tokens_to_text(&kept),

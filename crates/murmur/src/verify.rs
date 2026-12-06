@@ -3,6 +3,7 @@
 //! - Reference parity against PyTorch `KModel` oracle (`scripts/ref_oracle.py --out oracle.json`)
 //! - Word-level timestamp alignment verification
 
+use crate::config::SAMPLE_RATE;
 use crate::engine::KokoroEngine;
 use crate::g2p::{NormalizationOptions, chunk_english_text, join_timestamps};
 use crate::voices::VoiceManager;
@@ -125,7 +126,7 @@ pub fn run_verify(
     println!(
         "[PASS] determinism: {} samples ({:.2}s), max_drift = {:.3e}",
         run1.audio.len(),
-        run1.audio.len() as f64 / 24000.0,
+        run1.audio.len() as f64 / SAMPLE_RATE as f64,
         max_drift
     );
     if max_drift > 0.0 {
@@ -140,7 +141,7 @@ pub fn run_verify(
     let s0 = pack.style_for_len(c0.phonemes.chars().count());
     let out0 = engine.forward_phonemes(&c0.phonemes, s0, 1.0, true, false)?;
     let ts = join_timestamps(&c0.tokens, &out0.pred_dur);
-    let audio_dur = out0.audio.len() as f64 / 24000.0;
+    let audio_dur = out0.audio.len() as f64 / SAMPLE_RATE as f64;
     if ts.is_empty() {
         bail!("G2P produced zero word timestamps");
     }

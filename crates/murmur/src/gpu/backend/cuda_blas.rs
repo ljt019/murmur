@@ -3,7 +3,7 @@
 //! Computes row-major `C[M, N] = A[M, K] @ B[N, K]^T` by passing column-major
 //! `C^T[N, M] = B^T[N, K]^T @ A^T[K, M]` (`transa = T, transb = N`) to cuBLAS.
 
-use crate::gpu::{DeviceView, DeviceViewMut, Stream, bf16, check_len, dev_addr};
+use crate::gpu::{DeviceView, DeviceViewMut, Pod, Stream, bf16, check_gemm, dev_addr};
 use anyhow::{Result, anyhow};
 use cudarc::cublas::{result as blas_r, sys as blas};
 use std::ffi::c_void;
@@ -39,26 +39,24 @@ impl BlasContext {
         }
     }
 
-    /// Row-major `C[m, n] = A[m, k] @ B[n, k]^T` (all FP32, exact IEEE accumulation).
-    pub fn sgemm_nt(
+    fn gemm_nt_ex<T: Pod>(
         &self,
         stream: &Stream,
-        a: DeviceView<'_, f32>,
-        b: DeviceView<'_, f32>,
-        mut c: DeviceViewMut<'_, f32>,
+        a: DeviceView<'_, T>,
+        b: DeviceView<'_, T>,
+        c: DeviceViewMut<'_, f32>,
         m: usize,
         n: usize,
         k: usize,
+        in_ty: blas::cudaDataType_t,
+        algo: blas::cublasGemmAlgo_t,
+        label: &str,
     ) -> Result<()> {
-        if m == 0 || n == 0 || k == 0 {
+        if !check_gemm(label, a.len(), b.len(), c.len(), m, n, k)? {
             return Ok(());
         }
-        check_len("sgemm_nt A", a.len(), m * k)?;
-        check_len("sgemm_nt B", b.len(), n * k)?;
-        check_len("sgemm_nt C", c.len(), m * n)?;
         self.bind_stream(stream)?;
-        let alpha = 1.0f32;
-        let beta = 0.0f32;
+        let (alpha, beta) = (1.0f32, 0.0f32);
         unsafe {
             blas_r::gemm_ex(
                 self.handle,
@@ -69,22 +67,45 @@ impl BlasContext {
                 k as i32,
                 &alpha as *const f32 as *const c_void,
                 dev_addr(&b) as *const c_void,
-                blas::cudaDataType_t::CUDA_R_32F,
+                in_ty,
                 k as i32,
                 dev_addr(&a) as *const c_void,
-                blas::cudaDataType_t::CUDA_R_32F,
+                in_ty,
                 k as i32,
                 &beta as *const f32 as *const c_void,
                 dev_addr(&c) as *mut c_void,
                 blas::cudaDataType_t::CUDA_R_32F,
                 n as i32,
                 blas::cublasComputeType_t::CUBLAS_COMPUTE_32F,
-                blas::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
+                algo,
             )
-            .map_err(|e| anyhow!("cublasGemmEx(f32) m={m} n={n} k={k}: {e}"))?;
+            .map_err(|e| anyhow!("cublasGemmEx({label}) m={m} n={n} k={k}: {e}"))
         }
-        let _ = &mut c;
-        Ok(())
+    }
+
+    /// Row-major `C[m, n] = A[m, k] @ B[n, k]^T` (all FP32, exact IEEE accumulation).
+    pub fn sgemm_nt(
+        &self,
+        stream: &Stream,
+        a: DeviceView<'_, f32>,
+        b: DeviceView<'_, f32>,
+        c: DeviceViewMut<'_, f32>,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<()> {
+        self.gemm_nt_ex(
+            stream,
+            a,
+            b,
+            c,
+            m,
+            n,
+            k,
+            blas::cudaDataType_t::CUDA_R_32F,
+            blas::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT,
+            "sgemm_nt",
+        )
     }
 
     /// Row-major `C[m, n] (f32) = A[m, k] (bf16) @ B[n, k]^T (bf16)` via Tensor Cores.
@@ -93,45 +114,22 @@ impl BlasContext {
         stream: &Stream,
         a: DeviceView<'_, bf16>,
         b: DeviceView<'_, bf16>,
-        mut c: DeviceViewMut<'_, f32>,
+        c: DeviceViewMut<'_, f32>,
         m: usize,
         n: usize,
         k: usize,
     ) -> Result<()> {
-        if m == 0 || n == 0 || k == 0 {
-            return Ok(());
-        }
-        check_len("gemm_bf16 A", a.len(), m * k)?;
-        check_len("gemm_bf16 B", b.len(), n * k)?;
-        check_len("gemm_bf16 C", c.len(), m * n)?;
-        self.bind_stream(stream)?;
-        let alpha = 1.0f32;
-        let beta = 0.0f32;
-        unsafe {
-            blas_r::gemm_ex(
-                self.handle,
-                blas::cublasOperation_t::CUBLAS_OP_T,
-                blas::cublasOperation_t::CUBLAS_OP_N,
-                n as i32,
-                m as i32,
-                k as i32,
-                &alpha as *const f32 as *const c_void,
-                dev_addr(&b) as *const c_void,
-                blas::cudaDataType_t::CUDA_R_16BF,
-                k as i32,
-                dev_addr(&a) as *const c_void,
-                blas::cudaDataType_t::CUDA_R_16BF,
-                k as i32,
-                &beta as *const f32 as *const c_void,
-                dev_addr(&c) as *mut c_void,
-                blas::cudaDataType_t::CUDA_R_32F,
-                n as i32,
-                blas::cublasComputeType_t::CUBLAS_COMPUTE_32F,
-                blas::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT_TENSOR_OP,
-            )
-            .map_err(|e| anyhow!("cublasGemmEx(bf16) m={m} n={n} k={k}: {e}"))?;
-        }
-        let _ = &mut c;
-        Ok(())
+        self.gemm_nt_ex(
+            stream,
+            a,
+            b,
+            c,
+            m,
+            n,
+            k,
+            blas::cudaDataType_t::CUDA_R_16BF,
+            blas::cublasGemmAlgo_t::CUBLAS_GEMM_DEFAULT_TENSOR_OP,
+            "gemm_bf16",
+        )
     }
 }

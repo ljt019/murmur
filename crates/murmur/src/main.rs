@@ -10,10 +10,10 @@ mod verify;
 mod voices;
 mod weights;
 
-use crate::audio::{AudioFormat, encode_full, f32_to_i16, trim_silence_and_adjust_timestamps};
+use crate::audio::{AudioFormat, encode_full, f32_to_i16, postprocess_chunk};
 use crate::config::{find_existing_model_dir, resolve_model_dir};
 use crate::engine::KokoroEngine;
-use crate::g2p::{NormalizationOptions, chunk_english_text, join_timestamps};
+use crate::g2p::{NormalizationOptions, chunk_english_text};
 use crate::server::AppState;
 use crate::voices::{VoiceManager, is_british};
 use crate::weights::QuantMode;
@@ -103,29 +103,28 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
-
-    if let Commands::Voices = cli.command {
-        let vm = VoiceManager::with_optional_model_dir(find_existing_model_dir(
-            cli.model_dir.as_deref(),
-        ));
-        for v in vm.list_voices() {
-            println!("{v}");
-        }
-        return Ok(());
-    }
-
-    let model_dir = resolve_model_dir(cli.model_dir.as_deref())?;
+    let load_runtime = || -> Result<(KokoroEngine, VoiceManager)> {
+        let model_dir = resolve_model_dir(cli.model_dir.as_deref())?;
+        let engine = KokoroEngine::load(&model_dir, cli.device, cli.quant)?;
+        Ok((engine, VoiceManager::new(model_dir)))
+    };
 
     match cli.command {
-        Commands::Voices => unreachable!(),
+        Commands::Voices => {
+            let vm = VoiceManager::with_optional_model_dir(find_existing_model_dir(
+                cli.model_dir.as_deref(),
+            ));
+            for v in vm.list_voices() {
+                println!("{v}");
+            }
+            Ok(())
+        }
         Commands::Verify { oracle } => {
-            let mut engine = KokoroEngine::load(&model_dir, cli.device, cli.quant)?;
-            let voices = VoiceManager::new(model_dir);
+            let (mut engine, voices) = load_runtime()?;
             verify::run_verify(&mut engine, &voices, oracle.as_deref())
         }
         Commands::Bench { warmup, iters } => {
-            let mut engine = KokoroEngine::load(&model_dir, cli.device, cli.quant)?;
-            let voices = VoiceManager::new(model_dir);
+            let (mut engine, voices) = load_runtime()?;
             bench::run_bench(&mut engine, &voices, warmup, iters)
         }
         Commands::Synthesize {
@@ -138,8 +137,7 @@ async fn main() -> Result<()> {
             timestamps_out,
             deterministic,
         } => {
-            let mut engine = KokoroEngine::load(&model_dir, cli.device, cli.quant)?;
-            let voices = VoiceManager::new(model_dir);
+            let (mut engine, voices) = load_runtime()?;
             let (resolved, pack) = voices.get(&voice)?;
             let fmt_str = format
                 .or_else(|| out.extension().and_then(|e| e.to_str()).map(str::to_string))
@@ -167,20 +165,16 @@ async fn main() -> Result<()> {
                         deterministic,
                         false,
                     )?;
-                    let mut ts = join_timestamps(&chunk.tokens, &res.pred_dur);
-                    let pcm = f32_to_i16(&res.audio, 1.0);
-                    let trimmed = trim_silence_and_adjust_timestamps(
-                        &pcm,
-                        &chunk.graphemes,
+                    let (trimmed, ts) = postprocess_chunk(
+                        &res.audio,
+                        &res.pred_dur,
+                        &chunk,
+                        1.0,
                         speed,
                         idx + 1 == total,
-                        Some(&mut ts),
+                        true,
+                        &mut offset_s,
                     );
-                    for w in &mut ts {
-                        w.start_time = ((w.start_time + offset_s) * 1000.0).round() / 1000.0;
-                        w.end_time = ((w.end_time + offset_s) * 1000.0).round() / 1000.0;
-                    }
-                    offset_s += trimmed.len() as f64 / config::SAMPLE_RATE as f64;
                     all_pcm.extend_from_slice(&trimmed);
                     all_ts.extend(ts);
                 }
@@ -207,8 +201,7 @@ async fn main() -> Result<()> {
         } => {
             // Warm up embedded English G2P lexicon and neural OOV model before binding HTTP port
             g2p::warmup(is_british(None, &default_voice));
-            let engine = KokoroEngine::load(&model_dir, cli.device, cli.quant)?;
-            let voices = VoiceManager::new(model_dir);
+            let (engine, voices) = load_runtime()?;
             let _ = voices.get(&default_voice)?;
             let state = Arc::new(AppState::new(engine, voices, default_voice));
             server::serve(state, &host, port).await

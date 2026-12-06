@@ -74,21 +74,17 @@ gpu_kernel! {
         }
 
         // Reduce across the 8 threads owning hidden unit j (all within the same warp!).
-        acc_i += shuffle_xor_f32(acc_i, 4);
-        acc_i += shuffle_xor_f32(acc_i, 2);
-        acc_i += shuffle_xor_f32(acc_i, 1);
-
-        acc_f += shuffle_xor_f32(acc_f, 4);
-        acc_f += shuffle_xor_f32(acc_f, 2);
-        acc_f += shuffle_xor_f32(acc_f, 1);
-
-        acc_g += shuffle_xor_f32(acc_g, 4);
-        acc_g += shuffle_xor_f32(acc_g, 2);
-        acc_g += shuffle_xor_f32(acc_g, 1);
-
-        acc_o += shuffle_xor_f32(acc_o, 4);
-        acc_o += shuffle_xor_f32(acc_o, 2);
-        acc_o += shuffle_xor_f32(acc_o, 1);
+        #[inline(always)]
+        fn reduce8(mut v: f32) -> f32 {
+            v += shuffle_xor_f32(v, 4);
+            v += shuffle_xor_f32(v, 2);
+            v += shuffle_xor_f32(v, 1);
+            v
+        }
+        acc_i = reduce8(acc_i);
+        acc_f = reduce8(acc_f);
+        acc_g = reduce8(acc_g);
+        acc_o = reduce8(acc_o);
 
         if sub == 0 {
             let x_base = (t as usize) * 1024;

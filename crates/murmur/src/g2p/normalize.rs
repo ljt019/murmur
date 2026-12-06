@@ -223,37 +223,27 @@ pub fn normalize_text(text: &str, opts: &NormalizationOptions) -> String {
         s = UNIT_RE
             .replace_all(&s, |caps: &regex::Captures| {
                 let num = &caps[1];
-                let plural = num != "1";
-                let unit = match (&caps[2], plural) {
-                    ("GB", true) => "gigabytes",
-                    ("GB", false) => "gigabyte",
-                    ("MB", true) => "megabytes",
-                    ("MB", false) => "megabyte",
-                    ("KB", true) => "kilobytes",
-                    ("KB", false) => "kilobyte",
-                    ("TB", true) => "terabytes",
-                    ("TB", false) => "terabyte",
-                    ("GHz", _) => "gigahertz",
-                    ("MHz", _) => "megahertz",
-                    ("kHz", _) => "kilohertz",
-                    ("Hz", _) => "hertz",
-                    ("ms", true) => "milliseconds",
-                    ("ms", false) => "millisecond",
-                    ("km", true) => "kilometers",
-                    ("km", false) => "kilometer",
-                    ("cm", true) => "centimeters",
-                    ("cm", false) => "centimeter",
-                    ("mm", true) => "millimeters",
-                    ("mm", false) => "millimeter",
-                    ("kg", true) => "kilograms",
-                    ("kg", false) => "kilogram",
-                    ("mg", true) => "milligrams",
-                    ("mg", false) => "milligram",
-                    ("mph", _) => "miles per hour",
-                    ("kph", _) => "kilometers per hour",
-                    (other, _) => other,
+                let (base, pluralizes) = match &caps[2] {
+                    "GB" => ("gigabyte", true),
+                    "MB" => ("megabyte", true),
+                    "KB" => ("kilobyte", true),
+                    "TB" => ("terabyte", true),
+                    "GHz" => ("gigahertz", false),
+                    "MHz" => ("megahertz", false),
+                    "kHz" => ("kilohertz", false),
+                    "Hz" => ("hertz", false),
+                    "ms" => ("millisecond", true),
+                    "km" => ("kilometer", true),
+                    "cm" => ("centimeter", true),
+                    "mm" => ("millimeter", true),
+                    "kg" => ("kilogram", true),
+                    "mg" => ("milligram", true),
+                    "mph" => ("miles per hour", false),
+                    "kph" => ("kilometers per hour", false),
+                    other => (other, false),
                 };
-                format!("{num} {unit}")
+                let suffix = if pluralizes && num != "1" { "s" } else { "" };
+                format!("{num} {base}{suffix}")
             })
             .into_owned();
     }

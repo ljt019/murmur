@@ -3,8 +3,8 @@
 //! All 2D activation tensors use `[T, C]` (time-major, channel-contiguous) `f32` layout.
 
 use crate::common::{
-    INT8_MAX_F, RSQRT2, bid_x, bid_y, block_max, block_sum, clamp_sym, f2i_rn, fmaxf, gelu_new,
-    leaky_relu, ntid, rsqrtf, sigmoid, sync, tid, to_bf,
+    INT8_MAX_F, bid_x, bid_y, block_max, block_sum, clamp_sym, f2i_rn, fmaxf, gelu_new, leaky_relu,
+    ntid, quant_scales, rsqrtf, sigmoid, sqrtf, sync, tid, to_bf, welford_merge,
 };
 
 // ALBERT embedding lookup + position + token_type(0) + LayerNorm(128, eps=1e-12).
@@ -349,20 +349,9 @@ gpu_kernel! {
             let mut w = 1;
             while w < 8 {
                 let idx = (w * 32 + lane) as usize;
-                let c_b = unsafe { *s_cnt.add(idx) };
-                if c_b > 0.0 {
-                    let m_b = unsafe { *s_mean.add(idx) };
-                    let m2_b = unsafe { *s_m2.add(idx) };
-                    let new_cnt = tot_cnt + c_b;
-                    let delta = m_b - tot_mean;
-                    tot_mean = if tot_cnt == 0.0 {
-                        m_b
-                    } else {
-                        tot_mean + delta * (c_b / new_cnt)
-                    };
-                    tot_m2 = tot_m2 + m2_b + delta * delta * (tot_cnt * c_b / new_cnt);
-                    tot_cnt = new_cnt;
-                }
+                let (c_b, m_b, m2_b) =
+                    unsafe { (*s_cnt.add(idx), *s_mean.add(idx), *s_m2.add(idx)) };
+                welford_merge(&mut tot_cnt, &mut tot_mean, &mut tot_m2, c_b, m_b, m2_b);
                 w += 1;
             }
             let out_idx = ((tb as usize) * (c_dim as usize) + (c as usize)) * 3;
@@ -397,26 +386,15 @@ gpu_kernel! {
         let mut tb = 0;
         while tb < num_t_blocks {
             let idx = ((tb as usize) * (c_dim as usize) + (c as usize)) * 3;
-            let c_b = unsafe { *partials.add(idx) };
-            if c_b > 0.0 {
-                let m_b = unsafe { *partials.add(idx + 1) };
-                let m2_b = unsafe { *partials.add(idx + 2) };
-                let new_cnt = tot_cnt + c_b;
-                let delta = m_b - tot_mean;
-                tot_mean = if tot_cnt == 0.0 {
-                    m_b
-                } else {
-                    tot_mean + delta * (c_b / new_cnt)
-                };
-                tot_m2 = tot_m2 + m2_b + delta * delta * (tot_cnt * c_b / new_cnt);
-                tot_cnt = new_cnt;
-            }
+            let (c_b, m_b, m2_b) =
+                unsafe { (*partials.add(idx), *partials.add(idx + 1), *partials.add(idx + 2)) };
+            welford_merge(&mut tot_cnt, &mut tot_mean, &mut tot_m2, c_b, m_b, m2_b);
             tb += 1;
         }
         let var = if tot_cnt > 0.0 { tot_m2 / tot_cnt } else { 0.0 };
         unsafe {
             *out_mean.add(c as usize) = tot_mean;
-            *out_inv_std.add(c as usize) = 1.0 / crate::common::sqrtf(var + eps);
+            *out_inv_std.add(c as usize) = 1.0 / sqrtf(var + eps);
         }
     }
 }
@@ -555,40 +533,8 @@ gpu_kernel! {
     }
 }
 
-// Concatenates 3 tensors along channel dim: `[T, c0] + [T, c1] + [T, c2] -> [T, c0+c1+c2]`.
-// Grid: `((T * (c0+c1+c2)).div_ceil(256),)`, Block: `(256,)`.
-gpu_kernel! {
-    launch_bounds(256);
-    pub unsafe fn concat_channels3_f32(
-        a: *const f32,
-        b: *const f32,
-        c_in: *const f32,
-        out: *mut f32,
-        t_len: i32,
-        c0: i32,
-        c1: i32,
-        c2: i32,
-    ) {
-        let c_tot = c0 + c1 + c2;
-        let idx = bid_x() * ntid() + tid();
-        if idx >= t_len * c_tot {
-            return;
-        }
-        let t = (idx / c_tot) as usize;
-        let ch = idx % c_tot;
-        let v = if ch < c0 {
-            unsafe { *a.add(t * c0 as usize + ch as usize) }
-        } else if ch < c0 + c1 {
-            unsafe { *b.add(t * c1 as usize + (ch - c0) as usize) }
-        } else {
-            unsafe { *c_in.add(t * c2 as usize + (ch - c0 - c1) as usize) }
-        };
-        unsafe { *out.add(idx as usize) = v };
-    }
-}
-
-// Concatenates 4 tensors along channel dim: `[T, c0] + [T, c1] + [T, c2] + [T, c3]`.
-// Used in `Decoder.decode`: `[x(1024), asr_res(64), F0(1), N(1)] -> [T, 1090]`.
+// Concatenates up to 4 tensors along channel dim: `[T, c0] + [T, c1] + [T, c2] + [T, c3]`.
+// Passing `c3 == 0` concatenates 3 tensors (the `d_in` branch is never taken).
 // Grid: `((T * c_tot).div_ceil(256),)`, Block: `(256,)`.
 gpu_kernel! {
     launch_bounds(256);
@@ -648,9 +594,7 @@ gpu_kernel! {
             amax = fmaxf(amax, if v < 0.0 { -v } else { v });
             k += ntid();
         }
-        let row_max = unsafe { block_max(amax, smem) };
-        let scale = if row_max > 0.0 { row_max / INT8_MAX_F } else { 1.0 };
-        let inv_scale = if row_max > 0.0 { INT8_MAX_F / row_max } else { 0.0 };
+        let (scale, inv_scale) = quant_scales(unsafe { block_max(amax, smem) });
         if tid() == 0 {
             unsafe { *sx.add(row) = scale };
         }
@@ -683,10 +627,4 @@ gpu_kernel! {
             unsafe { *dst.add(idx as usize) = to_bf(*src.add(idx as usize)) };
         }
     }
-}
-
-/// Keep `RSQRT2` used without warning.
-#[allow(dead_code)]
-pub fn _rsqrt2_const() -> f32 {
-    RSQRT2
 }

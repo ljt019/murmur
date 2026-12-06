@@ -2,7 +2,8 @@
 //! depthwise ConvTranspose1d kernels in `[T, C]` row-major layout.
 
 use crate::common::{
-    INT8_MAX_F, bid_x, block_max, clamp_sym, f2i_rn, fmaxf, ntid, pack_bf2, tid, to_bf, warp_max,
+    INT8_MAX_F, bid_x, block_max, clamp_sym, f2i_rn, fmaxf, ntid, pack_bf2, quant_scales, tid,
+    to_bf, warp_max,
 };
 
 #[repr(C, align(16))]
@@ -13,8 +14,146 @@ struct F4(f32, f32, f32, f32);
 #[derive(Copy, Clone)]
 struct U2(u32, u32);
 
+#[inline(always)]
+fn amax4(v: F4) -> f32 {
+    let a0 = if v.0 < 0.0 { -v.0 } else { v.0 };
+    let a1 = if v.1 < 0.0 { -v.1 } else { v.1 };
+    let a2 = if v.2 < 0.0 { -v.2 } else { v.2 };
+    let a3 = if v.3 < 0.0 { -v.3 } else { v.3 };
+    fmaxf(fmaxf(a0, a1), fmaxf(a2, a3))
+}
+
+#[inline(always)]
+fn quant_pack4(v: F4, inv_scale: f32) -> u32 {
+    let q0 = f2i_rn(clamp_sym(v.0 * inv_scale, INT8_MAX_F)) as i8 as u8 as u32;
+    let q1 = f2i_rn(clamp_sym(v.1 * inv_scale, INT8_MAX_F)) as i8 as u8 as u32;
+    let q2 = f2i_rn(clamp_sym(v.2 * inv_scale, INT8_MAX_F)) as i8 as u8 as u32;
+    let q3 = f2i_rn(clamp_sym(v.3 * inv_scale, INT8_MAX_F)) as i8 as u8 as u32;
+    q0 | (q1 << 8) | (q2 << 16) | (q3 << 24)
+}
+
+trait Im2colStore {
+    type Elem: Copy;
+    const ZERO: Self::Elem;
+    unsafe fn store4(dst: *mut Self::Elem, v: F4);
+    unsafe fn store4_zero(dst: *mut Self::Elem);
+    fn cvt(v: f32) -> Self::Elem;
+}
+
+struct StoreF32;
+impl Im2colStore for StoreF32 {
+    type Elem = f32;
+    const ZERO: f32 = 0.0;
+    #[inline(always)]
+    unsafe fn store4(dst: *mut f32, v: F4) {
+        unsafe { *(dst as *mut F4) = v };
+    }
+    #[inline(always)]
+    unsafe fn store4_zero(dst: *mut f32) {
+        unsafe { *(dst as *mut F4) = F4(0.0, 0.0, 0.0, 0.0) };
+    }
+    #[inline(always)]
+    fn cvt(v: f32) -> f32 {
+        v
+    }
+}
+
+struct StoreBf16;
+impl Im2colStore for StoreBf16 {
+    type Elem = u16;
+    const ZERO: u16 = 0;
+    #[inline(always)]
+    unsafe fn store4(dst: *mut u16, v: F4) {
+        unsafe { *(dst as *mut U2) = U2(pack_bf2(v.0, v.1), pack_bf2(v.2, v.3)) };
+    }
+    #[inline(always)]
+    unsafe fn store4_zero(dst: *mut u16) {
+        unsafe { *(dst as *mut U2) = U2(0, 0) };
+    }
+    #[inline(always)]
+    fn cvt(v: f32) -> u16 {
+        to_bf(v)
+    }
+}
+
+#[inline(always)]
+unsafe fn im2col_body<S: Im2colStore>(
+    src: *const f32,
+    dst: *mut S::Elem,
+    t_in: i32,
+    c_in: i32,
+    kernel: i32,
+    stride: i32,
+    pad: i32,
+    dil: i32,
+    k_pad: i32,
+) {
+    let to = bid_x();
+    let out_base = (to as usize) * (k_pad as usize);
+    let t_base = to * stride - pad;
+    let ci = c_in as usize;
+    let t_id = tid();
+    let nt = ntid();
+
+    if (c_in & 3) == 0 && (k_pad & 3) == 0 {
+        let c4_max = c_in >> 2;
+        let mut kk = 0;
+        while kk < kernel {
+            let ti = t_base + kk * dil;
+            let dst_off = out_base + (kk as usize) * ci;
+            if ti >= 0 && ti < t_in {
+                let src_off = (ti as usize) * ci;
+                let mut c4 = t_id;
+                while c4 < c4_max {
+                    let off = (c4 as usize) << 2;
+                    unsafe {
+                        let v = *(src.add(src_off + off) as *const F4);
+                        S::store4(dst.add(dst_off + off), v);
+                    }
+                    c4 += nt;
+                }
+            } else {
+                let mut c4 = t_id;
+                while c4 < c4_max {
+                    let off = (c4 as usize) << 2;
+                    unsafe { S::store4_zero(dst.add(dst_off + off)) };
+                    c4 += nt;
+                }
+            }
+            kk += 1;
+        }
+    } else {
+        let mut kk = 0;
+        while kk < kernel {
+            let ti = t_base + kk * dil;
+            let dst_off = out_base + (kk as usize) * ci;
+            if ti >= 0 && ti < t_in {
+                let src_off = (ti as usize) * ci;
+                let mut c = t_id;
+                while c < c_in {
+                    unsafe { *dst.add(dst_off + c as usize) = S::cvt(*src.add(src_off + c as usize)) };
+                    c += nt;
+                }
+            } else {
+                let mut c = t_id;
+                while c < c_in {
+                    unsafe { *dst.add(dst_off + c as usize) = S::ZERO };
+                    c += nt;
+                }
+            }
+            kk += 1;
+        }
+    }
+    let k_active = kernel * c_in;
+    let mut col = k_active + t_id;
+    while col < k_pad {
+        unsafe { *dst.add(out_base + col as usize) = S::ZERO };
+        col += nt;
+    }
+}
+
 // 1D im2col: `src: [t_in, c_in]` -> `dst: [t_out, k_pad]` (`k_pad >= kernel * c_in`).
-// Uses 128-bit `F4` coalesced loads/stores whenever `c_in % 4 == 0` (100% of Generator convs).
+// Uses 128-bit `F4` coalesced loads/stores whenever `c_in % 4 == 0`.
 // Grid: `(t_out,)`, Block: `(128,)` (or `(256,)`).
 gpu_kernel! {
     launch_bounds(256);
@@ -29,75 +168,11 @@ gpu_kernel! {
         dil: i32,
         k_pad: i32,
     ) {
-        let to = bid_x();
-        let out_base = (to as usize) * (k_pad as usize);
-        let t_base = to * stride - pad;
-        let ci = c_in as usize;
-        let t_id = tid();
-        let nt = ntid();
-
-        if (c_in & 3) == 0 && (k_pad & 3) == 0 {
-            let c4_max = c_in >> 2;
-            let mut kk = 0;
-            while kk < kernel {
-                let ti = t_base + kk * dil;
-                let dst_off = out_base + (kk as usize) * ci;
-                if ti >= 0 && ti < t_in {
-                    let src_off = (ti as usize) * ci;
-                    let mut c4 = t_id;
-                    while c4 < c4_max {
-                        let off = (c4 as usize) << 2;
-                        unsafe {
-                            let v = *(src.add(src_off + off) as *const F4);
-                            *(dst.add(dst_off + off) as *mut F4) = v;
-                        }
-                        c4 += nt;
-                    }
-                } else {
-                    let mut c4 = t_id;
-                    while c4 < c4_max {
-                        let off = (c4 as usize) << 2;
-                        unsafe {
-                            *(dst.add(dst_off + off) as *mut F4) = F4(0.0, 0.0, 0.0, 0.0);
-                        }
-                        c4 += nt;
-                    }
-                }
-                kk += 1;
-            }
-        } else {
-            let mut kk = 0;
-            while kk < kernel {
-                let ti = t_base + kk * dil;
-                let dst_off = out_base + (kk as usize) * ci;
-                if ti >= 0 && ti < t_in {
-                    let src_off = (ti as usize) * ci;
-                    let mut c = t_id;
-                    while c < c_in {
-                        unsafe { *dst.add(dst_off + c as usize) = *src.add(src_off + c as usize) };
-                        c += nt;
-                    }
-                } else {
-                    let mut c = t_id;
-                    while c < c_in {
-                        unsafe { *dst.add(dst_off + c as usize) = 0.0f32 };
-                        c += nt;
-                    }
-                }
-                kk += 1;
-            }
-        }
-        let k_active = kernel * c_in;
-        let mut col = k_active + t_id;
-        while col < k_pad {
-            unsafe { *dst.add(out_base + col as usize) = 0.0f32 };
-            col += nt;
-        }
+        unsafe { im2col_body::<StoreF32>(src, dst, t_in, c_in, kernel, stride, pad, dil, k_pad) };
     }
 }
 
 // Fused 1D im2col + f32->bf16 cast for BF16 Tensor Core Conv1d GEMM.
-// Uses 128-bit `F4` loads + `pack_bf2` + 64-bit `U2` stores whenever `c_in % 4 == 0`.
 // Grid: `(t_out,)`, Block: `(128,)` (or `(256,)`).
 gpu_kernel! {
     launch_bounds(256);
@@ -112,73 +187,7 @@ gpu_kernel! {
         dil: i32,
         k_pad: i32,
     ) {
-        let to = bid_x();
-        let out_base = (to as usize) * (k_pad as usize);
-        let t_base = to * stride - pad;
-        let ci = c_in as usize;
-        let t_id = tid();
-        let nt = ntid();
-
-        if (c_in & 3) == 0 && (k_pad & 3) == 0 {
-            let c4_max = c_in >> 2;
-            let mut kk = 0;
-            while kk < kernel {
-                let ti = t_base + kk * dil;
-                let dst_off = out_base + (kk as usize) * ci;
-                if ti >= 0 && ti < t_in {
-                    let src_off = (ti as usize) * ci;
-                    let mut c4 = t_id;
-                    while c4 < c4_max {
-                        let off = (c4 as usize) << 2;
-                        unsafe {
-                            let v = *(src.add(src_off + off) as *const F4);
-                            let p0 = pack_bf2(v.0, v.1);
-                            let p1 = pack_bf2(v.2, v.3);
-                            *(dst.add(dst_off + off) as *mut U2) = U2(p0, p1);
-                        }
-                        c4 += nt;
-                    }
-                } else {
-                    let mut c4 = t_id;
-                    while c4 < c4_max {
-                        let off = (c4 as usize) << 2;
-                        unsafe {
-                            *(dst.add(dst_off + off) as *mut U2) = U2(0, 0);
-                        }
-                        c4 += nt;
-                    }
-                }
-                kk += 1;
-            }
-        } else {
-            let mut kk = 0;
-            while kk < kernel {
-                let ti = t_base + kk * dil;
-                let dst_off = out_base + (kk as usize) * ci;
-                if ti >= 0 && ti < t_in {
-                    let src_off = (ti as usize) * ci;
-                    let mut c = t_id;
-                    while c < c_in {
-                        let v = unsafe { *src.add(src_off + c as usize) };
-                        unsafe { *dst.add(dst_off + c as usize) = to_bf(v) };
-                        c += nt;
-                    }
-                } else {
-                    let mut c = t_id;
-                    while c < c_in {
-                        unsafe { *dst.add(dst_off + c as usize) = 0u16 };
-                        c += nt;
-                    }
-                }
-                kk += 1;
-            }
-        }
-        let k_active = kernel * c_in;
-        let mut col = k_active + t_id;
-        while col < k_pad {
-            unsafe { *dst.add(out_base + col as usize) = 0u16 };
-            col += nt;
-        }
+        unsafe { im2col_body::<StoreBf16>(src, dst, t_in, c_in, kernel, stride, pad, dil, k_pad) };
     }
 }
 
@@ -226,17 +235,11 @@ gpu_kernel! {
                 let ti = t_base + kk * dil;
                 if ti >= 0 && ti < t_in {
                     let v = unsafe { *(src.add((ti as usize) * 128 + c_off) as *const F4) };
-                    let a0 = if v.0 < 0.0 { -v.0 } else { v.0 };
-                    let a1 = if v.1 < 0.0 { -v.1 } else { v.1 };
-                    let a2 = if v.2 < 0.0 { -v.2 } else { v.2 };
-                    let a3 = if v.3 < 0.0 { -v.3 } else { v.3 };
-                    amax = fmaxf(amax, fmaxf(fmaxf(a0, a1), fmaxf(a2, a3)));
+                    amax = fmaxf(amax, amax4(v));
                 }
                 kk += 1;
             }
-            let row_max = warp_max(amax);
-            let scale = if row_max > 0.0 { row_max / INT8_MAX_F } else { 1.0 };
-            let inv_scale = if row_max > 0.0 { INT8_MAX_F / row_max } else { 0.0 };
+            let (scale, inv_scale) = quant_scales(warp_max(amax));
             if lane == 0 {
                 unsafe { *sx.add(to as usize) = scale };
             }
@@ -247,11 +250,7 @@ gpu_kernel! {
                 let dst_off = out_base + (kk as usize) * 128 + c_off;
                 let packed = if ti >= 0 && ti < t_in {
                     let v = unsafe { *(src.add((ti as usize) * 128 + c_off) as *const F4) };
-                    let q0 = f2i_rn(clamp_sym(v.0 * inv_scale, INT8_MAX_F)) as i8 as u8 as u32;
-                    let q1 = f2i_rn(clamp_sym(v.1 * inv_scale, INT8_MAX_F)) as i8 as u8 as u32;
-                    let q2 = f2i_rn(clamp_sym(v.2 * inv_scale, INT8_MAX_F)) as i8 as u8 as u32;
-                    let q3 = f2i_rn(clamp_sym(v.3 * inv_scale, INT8_MAX_F)) as i8 as u8 as u32;
-                    q0 | (q1 << 8) | (q2 << 16) | (q3 << 24)
+                    quant_pack4(v, inv_scale)
                 } else {
                     0u32
                 };
@@ -277,19 +276,13 @@ gpu_kernel! {
                     let mut c4 = t_id;
                     while c4 < c4_max {
                         let v = unsafe { *(src.add(src_off + ((c4 as usize) << 2)) as *const F4) };
-                        let a0 = if v.0 < 0.0 { -v.0 } else { v.0 };
-                        let a1 = if v.1 < 0.0 { -v.1 } else { v.1 };
-                        let a2 = if v.2 < 0.0 { -v.2 } else { v.2 };
-                        let a3 = if v.3 < 0.0 { -v.3 } else { v.3 };
-                        amax = fmaxf(amax, fmaxf(fmaxf(a0, a1), fmaxf(a2, a3)));
+                        amax = fmaxf(amax, amax4(v));
                         c4 += nt;
                     }
                 }
                 kk += 1;
             }
-            let row_max = unsafe { block_max(amax, smem) };
-            let scale = if row_max > 0.0 { row_max / INT8_MAX_F } else { 1.0 };
-            let inv_scale = if row_max > 0.0 { INT8_MAX_F / row_max } else { 0.0 };
+            let (scale, inv_scale) = quant_scales(unsafe { block_max(amax, smem) });
             if t_id == 0 {
                 unsafe { *sx.add(to as usize) = scale };
             }
@@ -304,12 +297,7 @@ gpu_kernel! {
                     while c4 < c4_max {
                         let off = (c4 as usize) << 2;
                         let v = unsafe { *(src.add(src_off + off) as *const F4) };
-                        let q0 = f2i_rn(clamp_sym(v.0 * inv_scale, INT8_MAX_F)) as i8 as u8 as u32;
-                        let q1 = f2i_rn(clamp_sym(v.1 * inv_scale, INT8_MAX_F)) as i8 as u8 as u32;
-                        let q2 = f2i_rn(clamp_sym(v.2 * inv_scale, INT8_MAX_F)) as i8 as u8 as u32;
-                        let q3 = f2i_rn(clamp_sym(v.3 * inv_scale, INT8_MAX_F)) as i8 as u8 as u32;
-                        let packed = q0 | (q1 << 8) | (q2 << 16) | (q3 << 24);
-                        unsafe { *(dst_q.add(dst_off + off) as *mut u32) = packed };
+                        unsafe { *(dst_q.add(dst_off + off) as *mut u32) = quant_pack4(v, inv_scale) };
                         c4 += nt;
                     }
                 } else {
@@ -333,16 +321,13 @@ gpu_kernel! {
                     let mut c = t_id;
                     while c < c_in {
                         let v = unsafe { *src.add(src_off + c as usize) };
-                        let av = if v < 0.0 { -v } else { v };
-                        amax = fmaxf(amax, av);
+                        amax = fmaxf(amax, if v < 0.0 { -v } else { v });
                         c += nt;
                     }
                 }
                 kk += 1;
             }
-            let row_max = unsafe { block_max(amax, smem) };
-            let scale = if row_max > 0.0 { row_max / INT8_MAX_F } else { 1.0 };
-            let inv_scale = if row_max > 0.0 { INT8_MAX_F / row_max } else { 0.0 };
+            let (scale, inv_scale) = quant_scales(unsafe { block_max(amax, smem) });
             if t_id == 0 {
                 unsafe { *sx.add(to as usize) = scale };
             }

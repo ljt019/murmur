@@ -49,84 +49,16 @@ unsafe fn ld_smem16(p: *const u8) -> [u32; 4] {
 }
 
 macro_rules! for_lit {
-    ($v:ident in 0..1 => $body:block) => {{
+    (@emit $v:ident [$($i:literal)*] $body:block) => {{
         #[allow(non_upper_case_globals)]
         {
-            const $v: usize = 0;
-            $body
+            $( { const $v: usize = $i; $body } )*
         }
     }};
-    ($v:ident in 0..2 => $body:block) => {{
-        #[allow(non_upper_case_globals)]
-        {
-            {
-                const $v: usize = 0;
-                $body
-            }
-            {
-                const $v: usize = 1;
-                $body
-            }
-        }
-    }};
-    ($v:ident in 0..4 => $body:block) => {{
-        #[allow(non_upper_case_globals)]
-        {
-            {
-                const $v: usize = 0;
-                $body
-            }
-            {
-                const $v: usize = 1;
-                $body
-            }
-            {
-                const $v: usize = 2;
-                $body
-            }
-            {
-                const $v: usize = 3;
-                $body
-            }
-        }
-    }};
-    ($v:ident in 0..8 => $body:block) => {{
-        #[allow(non_upper_case_globals)]
-        {
-            {
-                const $v: usize = 0;
-                $body
-            }
-            {
-                const $v: usize = 1;
-                $body
-            }
-            {
-                const $v: usize = 2;
-                $body
-            }
-            {
-                const $v: usize = 3;
-                $body
-            }
-            {
-                const $v: usize = 4;
-                $body
-            }
-            {
-                const $v: usize = 5;
-                $body
-            }
-            {
-                const $v: usize = 6;
-                $body
-            }
-            {
-                const $v: usize = 7;
-                $body
-            }
-        }
-    }};
+    ($v:ident in 0..1 => $b:block) => { for_lit!(@emit $v [0] $b) };
+    ($v:ident in 0..2 => $b:block) => { for_lit!(@emit $v [0 1] $b) };
+    ($v:ident in 0..4 => $b:block) => { for_lit!(@emit $v [0 1 2 3] $b) };
+    ($v:ident in 0..8 => $b:block) => { for_lit!(@emit $v [0 1 2 3 4 5 6 7] $b) };
 }
 
 macro_rules! gemm_kernel_rocm {

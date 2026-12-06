@@ -412,35 +412,6 @@ pub fn reflection_pad_left1(
     )
 }
 
-pub fn concat_channels3(
-    stream: &Stream,
-    a: DeviceView<'_, f32>,
-    b: DeviceView<'_, f32>,
-    c_in: DeviceView<'_, f32>,
-    mut out: DeviceViewMut<'_, f32>,
-    t_len: usize,
-    c0: usize,
-    c1: usize,
-    c2: usize,
-) -> Result<()> {
-    let total = t_len * (c0 + c1 + c2);
-    check_len("concat3 out", out.len(), total)?;
-    kernels::concat_channels3_f32(
-        total.div_ceil(256) as u32,
-        256u32,
-        0,
-        stream,
-        dev_ptr(&a),
-        dev_ptr(&b),
-        dev_ptr(&c_in),
-        dev_ptr_mut(&mut out),
-        t_len as i32,
-        c0 as i32,
-        c1 as i32,
-        c2 as i32,
-    )
-}
-
 pub fn concat_channels4(
     stream: &Stream,
     a: DeviceView<'_, f32>,

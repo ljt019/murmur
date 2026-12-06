@@ -66,18 +66,6 @@ pub fn bid_y() -> i32 {
 }
 
 #[inline(always)]
-pub fn bid_z() -> i32 {
-    amdgpu::workgroup_id_z() as i32
-}
-
-#[inline(always)]
-pub fn nbid_x() -> i32 {
-    let dp32 = amdgpu_dispatch_ptr() as *const u32;
-    let wg = ntid() as u32;
-    unsafe { (*dp32.add(3) / wg) as i32 }
-}
-
-#[inline(always)]
 pub fn nbid_y() -> i32 {
     let dp16 = amdgpu_dispatch_ptr() as *const u16;
     let dp32 = amdgpu_dispatch_ptr() as *const u32;
@@ -138,11 +126,6 @@ pub fn sinf(x: f32) -> f32 {
 }
 
 #[inline(always)]
-pub fn cosf(x: f32) -> f32 {
-    libm::cosf(x)
-}
-
-#[inline(always)]
 pub fn atan2f(y: f32, x: f32) -> f32 {
     libm::atan2f(y, x)
 }
@@ -150,11 +133,6 @@ pub fn atan2f(y: f32, x: f32) -> f32 {
 #[inline(always)]
 pub fn expf(x: f32) -> f32 {
     unsafe { llvm_exp2_f32(x * core::f32::consts::LOG2_E) }
-}
-
-#[inline(always)]
-pub fn logf(x: f32) -> f32 {
-    libm::logf(x)
 }
 
 #[inline(always)]

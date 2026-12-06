@@ -6,14 +6,12 @@
 //! - `GET  /v1/audio/voices`, `GET /v1/models`, `GET /health`, `GET /metrics`
 
 use crate::audio::{
-    AudioFormat, StreamingEncoder, encode_full, encode_pcm_bytes, f32_to_i16,
-    trim_silence_and_adjust_timestamps, wav_header,
+    AudioFormat, StreamingEncoder, encode_full, encode_pcm_bytes, f32_to_i16, postprocess_chunk,
+    wav_header,
 };
 use crate::config::{KokoroConfig, SAMPLE_RATE};
-use crate::engine::KokoroEngine;
-use crate::g2p::{
-    NormalizationOptions, PhonemeChunk, WordTimestamp, chunk_english_text, join_timestamps,
-};
+use crate::engine::{KokoroEngine, SynthOutput};
+use crate::g2p::{NormalizationOptions, PhonemeChunk, WordTimestamp, chunk_english_text};
 use crate::voices::{VoiceManager, VoicePack, is_british, is_supported_model_name};
 use anyhow::Result;
 use axum::{
@@ -30,7 +28,7 @@ use parking_lot::Mutex;
 use prometheus_client::{
     encoding::{EncodeLabelSet, text::encode as encode_prometheus},
     metrics::{counter::Counter, family::Family, gauge::Gauge, histogram::Histogram},
-    registry::Registry,
+    registry::{Metric, Registry},
 };
 use serde::{Deserialize, Serialize};
 use std::ops::ControlFlow;
@@ -81,74 +79,67 @@ impl Default for ServerMetrics {
             0.002, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0,
         ];
         let rtf_buckets = [0.001, 0.002, 0.005, 0.01, 0.02, 0.05, 0.1, 0.25, 0.5, 1.0];
-
-        let requests = Family::<RequestLabels, Counter>::default();
-        let chunks = Counter::default();
-        let audio_seconds = Counter::<f64, AtomicU64>::default();
-        let inference_seconds = Counter::<f64, AtomicU64>::default();
-        let in_flight = Gauge::default();
-        let chunk_inference_seconds = Histogram::new(latency_buckets);
-        let chunk_rtf = Histogram::new(rtf_buckets);
-        let queue_wait_seconds = Histogram::new(latency_buckets);
-        let time_to_first_audio_seconds = Histogram::new(latency_buckets);
-
-        registry.register(
-            "murmur_requests",
-            "Total synthesis requests received",
-            requests.clone(),
-        );
-        registry.register(
-            "murmur_chunks",
-            "Total text chunks synthesized",
-            chunks.clone(),
-        );
-        registry.register(
-            "murmur_audio_seconds",
-            "Total seconds of audio generated",
-            audio_seconds.clone(),
-        );
-        registry.register(
-            "murmur_inference_seconds",
-            "Total GPU inference seconds",
-            inference_seconds.clone(),
-        );
-        registry.register(
-            "murmur_in_flight_requests",
-            "Currently active synthesis requests",
-            in_flight.clone(),
-        );
-        registry.register(
-            "murmur_chunk_inference_duration_seconds",
-            "Per-chunk GPU inference latency in seconds",
-            chunk_inference_seconds.clone(),
-        );
-        registry.register(
-            "murmur_chunk_rtf",
-            "Per-chunk real-time factor (inference_s / audio_s)",
-            chunk_rtf.clone(),
-        );
-        registry.register(
-            "murmur_engine_queue_wait_seconds",
-            "Time spent waiting to acquire the GPU engine lock",
-            queue_wait_seconds.clone(),
-        );
-        registry.register(
-            "murmur_time_to_first_audio_seconds",
-            "Streaming latency from request arrival to first encoded audio chunk",
-            time_to_first_audio_seconds.clone(),
-        );
+        fn reg<M: Clone + Metric>(r: &mut Registry, name: &str, help: &str, m: M) -> M {
+            r.register(name, help, m.clone());
+            m
+        }
 
         Self {
+            requests: reg(
+                &mut registry,
+                "murmur_requests",
+                "Total synthesis requests received",
+                Family::default(),
+            ),
+            chunks: reg(
+                &mut registry,
+                "murmur_chunks",
+                "Total text chunks synthesized",
+                Counter::default(),
+            ),
+            audio_seconds: reg(
+                &mut registry,
+                "murmur_audio_seconds",
+                "Total seconds of audio generated",
+                Counter::default(),
+            ),
+            inference_seconds: reg(
+                &mut registry,
+                "murmur_inference_seconds",
+                "Total GPU inference seconds",
+                Counter::default(),
+            ),
+            in_flight: reg(
+                &mut registry,
+                "murmur_in_flight_requests",
+                "Currently active synthesis requests",
+                Gauge::default(),
+            ),
+            chunk_inference_seconds: reg(
+                &mut registry,
+                "murmur_chunk_inference_duration_seconds",
+                "Per-chunk GPU inference latency in seconds",
+                Histogram::new(latency_buckets),
+            ),
+            chunk_rtf: reg(
+                &mut registry,
+                "murmur_chunk_rtf",
+                "Per-chunk real-time factor (inference_s / audio_s)",
+                Histogram::new(rtf_buckets),
+            ),
+            queue_wait_seconds: reg(
+                &mut registry,
+                "murmur_engine_queue_wait_seconds",
+                "Time spent waiting to acquire the GPU engine lock",
+                Histogram::new(latency_buckets),
+            ),
+            time_to_first_audio_seconds: reg(
+                &mut registry,
+                "murmur_time_to_first_audio_seconds",
+                "Streaming latency from request arrival to first encoded audio chunk",
+                Histogram::new(latency_buckets),
+            ),
             registry,
-            requests,
-            chunks,
-            audio_seconds,
-            inference_seconds,
-            in_flight,
-            chunk_inference_seconds,
-            chunk_rtf,
-            queue_wait_seconds,
-            time_to_first_audio_seconds,
         }
     }
 }
@@ -233,6 +224,29 @@ impl AppState {
             permits: Arc::new(Semaphore::new(MAX_CONCURRENT_SYNTH)),
         }
     }
+    fn infer_timed(
+        &self,
+        phonemes: &str,
+        ref_s: &[f32],
+        speed: f32,
+        mut is_cancelled: impl FnMut() -> bool,
+    ) -> Result<Option<SynthOutput>> {
+        if is_cancelled() {
+            return Ok(None);
+        }
+        let wait_t0 = Instant::now();
+        let mut eng = self.engine.lock();
+        let wait_s = wait_t0.elapsed().as_secs_f64();
+        if is_cancelled() {
+            return Ok(None);
+        }
+        let infer_t0 = Instant::now();
+        let out = eng.forward_phonemes(phonemes, ref_s, speed, false, false)?;
+        let infer_s = infer_t0.elapsed().as_secs_f64();
+        drop(eng);
+        self.metrics.record_chunk(wait_s, infer_s, out.audio.len());
+        Ok(Some(out))
+    }
 }
 
 struct ApiError {
@@ -250,6 +264,14 @@ impl ApiError {
         }
     }
 
+    fn internal(code: &'static str, msg: impl Into<String>) -> Self {
+        Self {
+            status: StatusCode::INTERNAL_SERVER_ERROR,
+            code,
+            message: msg.into(),
+        }
+    }
+
     fn busy() -> Self {
         Self {
             status: StatusCode::SERVICE_UNAVAILABLE,
@@ -262,22 +284,14 @@ impl ApiError {
 impl From<anyhow::Error> for ApiError {
     fn from(e: anyhow::Error) -> Self {
         error!("inference error: {e:#}");
-        Self {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            code: "inference_error",
-            message: e.to_string(),
-        }
+        Self::internal("inference_error", e.to_string())
     }
 }
 
 impl From<JoinError> for ApiError {
     fn from(e: JoinError) -> Self {
         error!("worker join error: {e}");
-        Self {
-            status: StatusCode::INTERNAL_SERVER_ERROR,
-            code: "join_error",
-            message: e.to_string(),
-        }
+        Self::internal("join_error", e.to_string())
     }
 }
 
@@ -479,46 +493,25 @@ fn synthesize_chunks(
     let mut offset_s = 0.0f64;
 
     for (idx, chunk) in prep.chunks.iter().enumerate() {
-        if is_cancelled() {
-            return Ok(());
-        }
         let ref_s = prep.pack.style_for_len(chunk.phonemes.chars().count());
-        let wait_t0 = Instant::now();
-        let mut eng = state.engine.lock();
-        let wait_s = wait_t0.elapsed().as_secs_f64();
-        if is_cancelled() {
+        let Some(out) = state.infer_timed(&chunk.phonemes, ref_s, prep.speed, &mut is_cancelled)?
+        else {
             return Ok(());
-        }
-        let infer_t0 = Instant::now();
-        let out = eng.forward_phonemes(&chunk.phonemes, ref_s, prep.speed, false, false)?;
-        let infer_s = infer_t0.elapsed().as_secs_f64();
-        drop(eng);
-        state.metrics.record_chunk(wait_s, infer_s, out.audio.len());
-
-        let mut chunk_ts = if want_ts {
-            join_timestamps(&chunk.tokens, &out.pred_dur)
-        } else {
-            Vec::new()
         };
-        let pcm = f32_to_i16(&out.audio, prep.volume_multiplier);
-        let trimmed = trim_silence_and_adjust_timestamps(
-            &pcm,
-            &chunk.graphemes,
+        let (pcm, timestamps) = postprocess_chunk(
+            &out.audio,
+            &out.pred_dur,
+            chunk,
+            prep.volume_multiplier,
             prep.speed,
             idx + 1 == total,
-            want_ts.then_some(chunk_ts.as_mut_slice()),
+            want_ts,
+            &mut offset_s,
         );
-        if want_ts {
-            for ts in &mut chunk_ts {
-                ts.start_time = ((ts.start_time + offset_s) * 1000.0).round() / 1000.0;
-                ts.end_time = ((ts.end_time + offset_s) * 1000.0).round() / 1000.0;
-            }
-            offset_s += trimmed.len() as f64 / SAMPLE_RATE as f64;
-        }
         if on_chunk(SynthChunkOut {
             idx,
-            pcm: trimmed,
-            timestamps: chunk_ts,
+            pcm,
+            timestamps,
         })?
         .is_break()
         {
@@ -526,6 +519,10 @@ fn synthesize_chunks(
         }
     }
     Ok(())
+}
+
+fn send_stream_err(tx: &mpsc::Sender<Result<Vec<u8>, std::io::Error>>, e: impl std::fmt::Display) {
+    let _ = tx.blocking_send(Err(std::io::Error::other(e.to_string())));
 }
 
 fn audio_headers(fmt: AudioFormat, streaming: bool) -> HeaderMap {
@@ -589,7 +586,7 @@ async fn handle_speech(
         let mut enc = match StreamingEncoder::new(fmt) {
             Ok(e) => e,
             Err(e) => {
-                let _ = tx.blocking_send(Err(std::io::Error::other(e.to_string())));
+                send_stream_err(&tx, e);
                 return;
             }
         };
@@ -598,6 +595,12 @@ async fn handle_speech(
             return;
         }
         let mut sent_first_audio = false;
+        let mut mark_ttfa = || {
+            if !sent_first_audio {
+                state_bg.metrics.record_ttfa(req_t0.elapsed().as_secs_f64());
+                sent_first_audio = true;
+            }
+        };
         let res = synthesize_chunks(
             &state_bg,
             &prep,
@@ -606,10 +609,7 @@ async fn handle_speech(
             |chunk| {
                 let bytes = enc.push(&chunk.pcm)?;
                 if !bytes.is_empty() {
-                    if !sent_first_audio {
-                        state_bg.metrics.record_ttfa(req_t0.elapsed().as_secs_f64());
-                        sent_first_audio = true;
-                    }
+                    mark_ttfa();
                     if tx.blocking_send(Ok(bytes)).is_err() {
                         return Ok(ControlFlow::Break(()));
                     }
@@ -619,7 +619,7 @@ async fn handle_speech(
         );
         if let Err(e) = res {
             error!("stream inference failed: {e:#}");
-            let _ = tx.blocking_send(Err(std::io::Error::other(e.to_string())));
+            send_stream_err(&tx, e);
             return;
         }
         if tx.is_closed() {
@@ -627,15 +627,11 @@ async fn handle_speech(
         }
         match enc.finish() {
             Ok(tail) if !tail.is_empty() => {
-                if !sent_first_audio {
-                    state_bg.metrics.record_ttfa(req_t0.elapsed().as_secs_f64());
-                }
+                mark_ttfa();
                 let _ = tx.blocking_send(Ok(tail));
             }
             Ok(_) => {}
-            Err(e) => {
-                let _ = tx.blocking_send(Err(std::io::Error::other(e.to_string())));
-            }
+            Err(e) => send_stream_err(&tx, e),
         }
     });
 
@@ -735,7 +731,7 @@ async fn handle_captioned_speech(
         );
         if let Err(e) = res {
             error!("captioned stream inference failed: {e:#}");
-            let _ = tx.blocking_send(Err(std::io::Error::other(e.to_string())));
+            send_stream_err(&tx, e);
         }
     });
 
@@ -818,16 +814,9 @@ async fn handle_generate_from_phonemes(
             .get(&voice_expr)
             .map_err(|e| ApiError::bad_request("invalid_voice", e.to_string()))?;
         let ref_s = pack.style_for_len(ps.chars().count());
-        let wait_t0 = Instant::now();
-        let mut eng = state_bg.engine.lock();
-        let wait_s = wait_t0.elapsed().as_secs_f64();
-        let infer_t0 = Instant::now();
-        let out = eng.forward_phonemes(&ps, ref_s, speed, false, false)?;
-        let infer_s = infer_t0.elapsed().as_secs_f64();
-        drop(eng);
-        state_bg
-            .metrics
-            .record_chunk(wait_s, infer_s, out.audio.len());
+        let out = state_bg
+            .infer_timed(&ps, ref_s, speed, || false)?
+            .expect("non-cancellable inference");
         let pcm = f32_to_i16(&out.audio, 1.0);
         Ok(encode_full(&pcm, AudioFormat::Wav)?)
     })

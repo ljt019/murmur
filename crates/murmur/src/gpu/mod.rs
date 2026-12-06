@@ -1,16 +1,13 @@
 #![allow(clippy::too_many_arguments, clippy::missing_safety_doc)]
 //! murmur's GPU host layer, backed by CUDA (`cudarc`) or ROCm (`rocm-rs`) behind `backend/`.
 
-#[allow(dead_code)]
 pub mod backend;
-#[allow(dead_code)]
 pub mod launch;
 pub mod ops;
 
-#[allow(unused_imports)]
 pub use backend::{
-    BlasContext, DeviceBuf, DeviceView, DeviceViewMut, Pod, Stream, device_identity, init_device,
-    mem_info, new_stream,
+    BlasContext, DeviceBuf, DeviceView, DeviceViewMut, Pod, Stream, init_device, mem_info,
+    new_stream,
 };
 pub use half::bf16;
 
@@ -131,4 +128,22 @@ pub(crate) fn check_len(what: &str, have: usize, need: usize) -> Result<()> {
         bail!("{what}: device buffer has {have} elements, needs {need}");
     }
     Ok(())
+}
+
+pub(crate) fn check_gemm(
+    label: &str,
+    a_len: usize,
+    b_len: usize,
+    c_len: usize,
+    m: usize,
+    n: usize,
+    k: usize,
+) -> Result<bool> {
+    if m == 0 || n == 0 || k == 0 {
+        return Ok(false);
+    }
+    check_len(&format!("{label} A"), a_len, m * k)?;
+    check_len(&format!("{label} B"), b_len, n * k)?;
+    check_len(&format!("{label} C"), c_len, m * n)?;
+    Ok(true)
 }

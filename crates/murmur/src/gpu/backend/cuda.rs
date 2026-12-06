@@ -122,19 +122,6 @@ pub fn memcpy_dtod<T: Pod>(
     Ok(())
 }
 
-pub fn memset_zeros<T: Pod>(stream: &Stream, dst: &mut DeviceViewMut<'_, T>) -> Result<()> {
-    stream.memset_zeros(dst)?;
-    Ok(())
-}
-
-pub fn device_identity() -> Result<(String, i32)> {
-    let ctx = raw_context()?;
-    let name = ctx.name()?;
-    let mut version = 0;
-    unsafe { sys::cuDriverGetVersion(&mut version).result()? };
-    Ok((name, version))
-}
-
 fn module() -> Result<&'static Arc<CudaModule>> {
     static MODULE: OnceLock<Arc<CudaModule>> = OnceLock::new();
     if let Some(m) = MODULE.get() {
@@ -157,7 +144,7 @@ pub(crate) struct Kernel {
 }
 
 impl Kernel {
-    fn lookup(name: &'static str) -> Result<Self> {
+    pub(crate) fn lookup(name: &'static str) -> Result<Self> {
         let f = module()?
             .load_function(name)
             .map_err(|e| anyhow!("kernel {name} not found in the embedded module: {e}"))?;
@@ -167,17 +154,6 @@ impl Kernel {
             max_smem: AtomicUsize::new(0),
             smem_lock: Mutex::new(()),
         })
-    }
-
-    pub(crate) fn cached(
-        slot: &'static OnceLock<Kernel>,
-        name: &'static str,
-    ) -> Result<&'static Kernel> {
-        if let Some(k) = slot.get() {
-            return Ok(k);
-        }
-        let k = Kernel::lookup(name)?;
-        Ok(slot.get_or_init(|| k))
     }
 
     fn ensure_dynamic_smem(&self, bytes: usize) -> Result<()> {

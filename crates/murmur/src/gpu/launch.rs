@@ -2,10 +2,9 @@
 
 use super::backend::Kernel;
 use super::{DevPtr, Stream};
+use std::sync::OnceLock;
 
-pub fn preload_module() -> anyhow::Result<()> {
-    super::backend::preload_module()
-}
+pub use super::backend::preload_module;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Dim3 {
@@ -19,41 +18,23 @@ impl From<u32> for Dim3 {
         Dim3 { x, y: 1, z: 1 }
     }
 }
-impl From<i32> for Dim3 {
-    fn from(x: i32) -> Self {
-        Dim3 {
-            x: x as u32,
-            y: 1,
-            z: 1,
-        }
-    }
-}
+
 impl From<(u32, u32)> for Dim3 {
     fn from((x, y): (u32, u32)) -> Self {
         Dim3 { x, y, z: 1 }
     }
 }
-impl From<(i32, i32)> for Dim3 {
-    fn from((x, y): (i32, i32)) -> Self {
-        Dim3 {
-            x: x as u32,
-            y: y as u32,
-            z: 1,
+
+impl Kernel {
+    pub(crate) fn cached(
+        slot: &'static OnceLock<Kernel>,
+        name: &'static str,
+    ) -> anyhow::Result<&'static Kernel> {
+        if let Some(k) = slot.get() {
+            return Ok(k);
         }
-    }
-}
-impl From<(u32, u32, u32)> for Dim3 {
-    fn from((x, y, z): (u32, u32, u32)) -> Self {
-        Dim3 { x, y, z }
-    }
-}
-impl From<(i32, i32, i32)> for Dim3 {
-    fn from((x, y, z): (i32, i32, i32)) -> Self {
-        Dim3 {
-            x: x as u32,
-            y: y as u32,
-            z: z as u32,
-        }
+        let k = Kernel::lookup(name)?;
+        Ok(slot.get_or_init(|| k))
     }
 }
 

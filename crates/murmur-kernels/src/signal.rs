@@ -52,29 +52,16 @@ const COS_20: [f32; 20] = [
     0.951_056_54,
 ];
 
-/// Exact `sin(2 * pi * j / 20)` for `j = 0..20`.
-const SIN_20: [f32; 20] = [
-    0.0,
-    0.309_017,
-    0.587_785_24,
-    0.809_017,
-    0.951_056_54,
-    1.0,
-    0.951_056_54,
-    0.809_017,
-    0.587_785_24,
-    0.309_017,
-    0.0,
-    -0.309_017,
-    -0.587_785_24,
-    -0.809_017,
-    -0.951_056_54,
-    -1.0,
-    -0.951_056_54,
-    -0.809_017,
-    -0.587_785_24,
-    -0.309_017,
-];
+/// Exact `sin(2 * pi * j / 20) == cos(2 * pi * (j + 15) / 20)` for `j = 0..20`.
+const SIN_20: [f32; 20] = {
+    let mut t = [0.0f32; 20];
+    let mut j = 0;
+    while j < 20 {
+        t[j] = COS_20[(j + 15) % 20];
+        j += 1;
+    }
+    t
+};
 
 /// Python-compatible Euclidean modulo 1.0: `x - floor(x)`.
 #[inline(always)]
@@ -307,10 +294,4 @@ gpu_kernel! {
         let sample = if den > 1e-11 { num / den } else { 0.0 };
         unsafe { *audio.add(t as usize) = sample };
     }
-}
-
-/// Keep `PI` used cleanly.
-#[allow(dead_code)]
-pub fn _pi_const() -> f32 {
-    PI
 }

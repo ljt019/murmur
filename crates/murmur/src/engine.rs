@@ -10,7 +10,7 @@ use crate::gpu::{
 };
 use crate::weights::{
     AdaInFc, AdaInResBlock1Weights, AdainResBlk1dWeights, BiLstmLayer, Conv1dLayer,
-    ConvTranspose1dLayer, KokoroWeights, LinearLayer, MatrixWeight, QuantMode,
+    ConvTranspose1dLayer, KokoroWeights, LinearLayer, MatrixWeight, QuantMode, ResBlock1Stage,
 };
 use anyhow::{Result, bail};
 use std::path::Path;
@@ -42,7 +42,6 @@ struct GemmScratch {
     im2col_bf16: DeviceBuf<bf16>,
     im2col_i8: DeviceBuf<i8>,
     row_scales: DeviceBuf<f32>,
-    col_f32: DeviceBuf<f32>,
 }
 
 struct AdainScratch {
@@ -64,6 +63,7 @@ struct Scratch {
     gemm: GemmScratch,
     adain: AdainScratch,
     lstm: LstmScratch,
+    col_f32: DeviceBuf<f32>,
     ids: DeviceBuf<i32>,
     pred_dur: DeviceBuf<i32>,
     frame_to_tok: DeviceBuf<i32>,
@@ -108,7 +108,6 @@ impl Scratch {
                 im2col_bf16: gpu::alloc(stream, 512 * 2560)?,
                 im2col_i8: gpu::alloc(stream, 512 * 2560)?,
                 row_scales: gpu::alloc(stream, 16384)?,
-                col_f32: gpu::alloc(stream, 1)?,
             },
             adain: AdainScratch {
                 gamma_beta: gpu::alloc(stream, 2180)?,
@@ -123,6 +122,7 @@ impl Scratch {
                 ih_fwd: gpu::alloc(stream, 512 * 1024)?,
                 ih_bwd: gpu::alloc(stream, 512 * 1024)?,
             },
+            col_f32: gpu::alloc(stream, 1)?,
             ids: gpu::alloc(stream, 512)?,
             pred_dur: gpu::alloc(stream, 512)?,
             frame_to_tok: gpu::alloc(stream, 4096)?,
@@ -163,852 +163,653 @@ impl Scratch {
 // Disjoint low-level layer runners
 // -------------------------------------------------------------------------------------------------
 
-fn run_matrix_gemm(
-    stream: &Stream,
-    blas: &BlasContext,
-    gs: &mut GemmScratch,
-    x: DeviceView<'_, f32>,
-    weight: &MatrixWeight,
-    bias: Option<DeviceView<'_, f32>>,
-    res: Option<DeviceView<'_, f32>>,
-    mut out: DeviceViewMut<'_, f32>,
-    m: usize,
-    act: i32,
-    slope: f32,
-) -> Result<()> {
-    let out_features = match weight {
-        MatrixWeight::Fp32 {
-            w,
-            out_features,
-            in_features,
-        } => {
-            blas.sgemm_nt(
-                stream,
-                x,
-                w.as_view(),
-                out.slice_mut(..),
-                m,
-                *out_features,
-                *in_features,
-            )?;
-            *out_features
-        }
-        MatrixWeight::Bf16 {
-            w,
-            out_features,
-            in_features,
-        } => {
-            gpu::grow(stream, &mut gs.im2col_bf16, m * *in_features)?;
-            ops::cast_f32_to_bf16(
-                stream,
-                x,
-                gs.im2col_bf16.slice_mut(..m * *in_features),
-                m * *in_features,
-            )?;
-            blas.gemm_bf16_nt_f32(
-                stream,
-                gs.im2col_bf16.slice(..m * *in_features),
-                w.as_view(),
-                out.slice_mut(..),
-                m,
-                *out_features,
-                *in_features,
-            )?;
-            *out_features
-        }
-        MatrixWeight::Int8 {
-            q,
-            scales,
-            out_features,
-            in_features,
-            k_pad,
-        } => {
-            if res.is_some() && act != 0 {
-                bail!("INT8 fused GEMM does not support both residual add and post-activation");
-            }
-            gpu::grow(stream, &mut gs.im2col_i8, m * *k_pad)?;
-            gpu::grow(stream, &mut gs.row_scales, m)?;
-            ops::quantize_rows_i8(
-                stream,
-                x,
-                gs.im2col_i8.slice_mut(..m * *k_pad),
-                gs.row_scales.slice_mut(..m),
-                m,
-                *in_features,
-                *k_pad,
-            )?;
-            ops::gemm_w8a8_i8_f32(
-                stream,
-                gs.im2col_i8.slice(..m * *k_pad),
-                gs.row_scales.slice(..m),
-                q.as_view(),
-                scales.as_view(),
-                bias,
-                res,
-                out.slice_mut(..),
-                m,
-                *out_features,
-                *k_pad,
-            )?;
-            if act != 0 {
-                ops::add_bias_act(
-                    stream,
+struct Ctx<'a> {
+    stream: &'a Stream,
+    blas: &'a BlasContext,
+    gs: &'a mut GemmScratch,
+    adain: &'a mut AdainScratch,
+    ls: &'a mut LstmScratch,
+}
+
+impl Ctx<'_> {
+    fn sgemm_bias(
+        &self,
+        x: DeviceView<'_, f32>,
+        w: DeviceView<'_, f32>,
+        bias: DeviceView<'_, f32>,
+        mut out: DeviceViewMut<'_, f32>,
+        m: usize,
+        n: usize,
+        k: usize,
+    ) -> Result<()> {
+        self.blas
+            .sgemm_nt(self.stream, x, w, out.slice_mut(..), m, n, k)?;
+        ops::add_bias_act(self.stream, out, Some(bias), m, n, 0, 0.0)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn matrix_gemm(
+        &mut self,
+        x: DeviceView<'_, f32>,
+        weight: &MatrixWeight,
+        bias: Option<DeviceView<'_, f32>>,
+        res: Option<DeviceView<'_, f32>>,
+        mut out: DeviceViewMut<'_, f32>,
+        m: usize,
+        act: i32,
+        slope: f32,
+    ) -> Result<()> {
+        let out_features = match weight {
+            MatrixWeight::Fp32 {
+                w,
+                out_features,
+                in_features,
+            } => {
+                self.blas.sgemm_nt(
+                    self.stream,
+                    x,
+                    w.as_view(),
                     out.slice_mut(..),
-                    None,
                     m,
                     *out_features,
-                    act,
-                    slope,
+                    *in_features,
                 )?;
+                *out_features
             }
-            return Ok(());
+            MatrixWeight::Bf16 {
+                w,
+                out_features,
+                in_features,
+            } => {
+                let n_in = m * *in_features;
+                gpu::grow(self.stream, &mut self.gs.im2col_bf16, n_in)?;
+                ops::cast_f32_to_bf16(self.stream, x, self.gs.im2col_bf16.slice_mut(..n_in), n_in)?;
+                self.blas.gemm_bf16_nt_f32(
+                    self.stream,
+                    self.gs.im2col_bf16.slice(..n_in),
+                    w.as_view(),
+                    out.slice_mut(..),
+                    m,
+                    *out_features,
+                    *in_features,
+                )?;
+                *out_features
+            }
+            MatrixWeight::Int8 {
+                q,
+                scales,
+                out_features,
+                in_features,
+                k_pad,
+            } => {
+                if res.is_some() && act != 0 {
+                    bail!("INT8 fused GEMM does not support both residual add and post-activation");
+                }
+                gpu::grow(self.stream, &mut self.gs.im2col_i8, m * *k_pad)?;
+                gpu::grow(self.stream, &mut self.gs.row_scales, m)?;
+                ops::quantize_rows_i8(
+                    self.stream,
+                    x,
+                    self.gs.im2col_i8.slice_mut(..m * *k_pad),
+                    self.gs.row_scales.slice_mut(..m),
+                    m,
+                    *in_features,
+                    *k_pad,
+                )?;
+                ops::gemm_w8a8_i8_f32(
+                    self.stream,
+                    self.gs.im2col_i8.slice(..m * *k_pad),
+                    self.gs.row_scales.slice(..m),
+                    q.as_view(),
+                    scales.as_view(),
+                    bias,
+                    res,
+                    out.slice_mut(..),
+                    m,
+                    *out_features,
+                    *k_pad,
+                )?;
+                if act != 0 {
+                    ops::add_bias_act(self.stream, out, None, m, *out_features, act, slope)?;
+                }
+                return Ok(());
+            }
+        };
+        if bias.is_some() || act != 0 {
+            ops::add_bias_act(
+                self.stream,
+                out.slice_mut(..),
+                bias,
+                m,
+                out_features,
+                act,
+                slope,
+            )?;
         }
-    };
-    if bias.is_some() || act != 0 {
-        ops::add_bias_act(stream, out.slice_mut(..), bias, m, out_features, act, slope)?;
+        if let Some(r) = res {
+            ops::add_scaled_inplace(self.stream, out, r, m * out_features, 1.0)?;
+        }
+        Ok(())
     }
-    if let Some(r) = res {
-        ops::add_scaled_inplace(stream, out.slice_mut(..), r, m * out_features, 1.0)?;
+
+    fn linear(
+        &mut self,
+        x: DeviceView<'_, f32>,
+        layer: &LinearLayer,
+        out: DeviceViewMut<'_, f32>,
+        m: usize,
+    ) -> Result<()> {
+        self.linear_act(x, layer, out, m, 0)
     }
-    Ok(())
-}
 
-fn run_linear(
-    stream: &Stream,
-    blas: &BlasContext,
-    gs: &mut GemmScratch,
-    x: DeviceView<'_, f32>,
-    layer: &LinearLayer,
-    out: DeviceViewMut<'_, f32>,
-    m: usize,
-    act: i32,
-    slope: f32,
-) -> Result<()> {
-    run_matrix_gemm(
-        stream,
-        blas,
-        gs,
-        x,
-        &layer.weight,
-        layer.bias.as_ref().map(|b| b.as_view()),
-        None,
-        out,
-        m,
-        act,
-        slope,
-    )
-}
-
-fn run_conv1d(
-    stream: &Stream,
-    blas: &BlasContext,
-    gs: &mut GemmScratch,
-    x: DeviceView<'_, f32>,
-    layer: &Conv1dLayer,
-    res: Option<DeviceView<'_, f32>>,
-    mut out: DeviceViewMut<'_, f32>,
-    t_in: usize,
-) -> Result<usize> {
-    let t_out = (t_in + 2 * layer.pad - layer.dil * (layer.kernel - 1) - 1) / layer.stride + 1;
-    let bias = layer.bias.as_ref().map(|b| b.as_view());
-
-    if layer.kernel == 1 && layer.stride == 1 && layer.pad == 0 {
-        run_matrix_gemm(
-            stream,
-            blas,
-            gs,
+    fn linear_act(
+        &mut self,
+        x: DeviceView<'_, f32>,
+        layer: &LinearLayer,
+        out: DeviceViewMut<'_, f32>,
+        m: usize,
+        act: i32,
+    ) -> Result<()> {
+        self.matrix_gemm(
             x,
             &layer.weight,
-            bias,
-            res,
+            layer.bias.as_ref().map(|b| b.as_view()),
+            None,
             out,
-            t_out,
+            m,
+            act,
+            0.0,
+        )
+    }
+
+    fn conv1d(
+        &mut self,
+        x: DeviceView<'_, f32>,
+        layer: &Conv1dLayer,
+        res: Option<DeviceView<'_, f32>>,
+        mut out: DeviceViewMut<'_, f32>,
+        t_in: usize,
+    ) -> Result<usize> {
+        let t_out = (t_in + 2 * layer.pad - layer.dil * (layer.kernel - 1) - 1) / layer.stride + 1;
+        let bias = layer.bias.as_ref().map(|b| b.as_view());
+        if layer.kernel == 1 && layer.stride == 1 && layer.pad == 0 {
+            self.matrix_gemm(x, &layer.weight, bias, res, out, t_out, 0, 0.0)?;
+            return Ok(t_out);
+        }
+
+        let out_features = match &layer.weight {
+            MatrixWeight::Fp32 {
+                w,
+                out_features,
+                in_features,
+            } => {
+                let n = t_out * *in_features;
+                gpu::grow(self.stream, &mut self.gs.im2col_f32, n)?;
+                ops::im2col_f32(
+                    self.stream,
+                    x,
+                    self.gs.im2col_f32.slice_mut(..n),
+                    t_in,
+                    t_out,
+                    layer.c_in,
+                    layer.kernel,
+                    layer.stride,
+                    layer.pad,
+                    layer.dil,
+                    *in_features,
+                )?;
+                self.blas.sgemm_nt(
+                    self.stream,
+                    self.gs.im2col_f32.slice(..n),
+                    w.as_view(),
+                    out.slice_mut(..),
+                    t_out,
+                    *out_features,
+                    *in_features,
+                )?;
+                *out_features
+            }
+            MatrixWeight::Bf16 {
+                w,
+                out_features,
+                in_features,
+            } => {
+                let n = t_out * *in_features;
+                gpu::grow(self.stream, &mut self.gs.im2col_bf16, n)?;
+                ops::im2col_bf16(
+                    self.stream,
+                    x,
+                    self.gs.im2col_bf16.slice_mut(..n),
+                    t_in,
+                    t_out,
+                    layer.c_in,
+                    layer.kernel,
+                    layer.stride,
+                    layer.pad,
+                    layer.dil,
+                    *in_features,
+                )?;
+                self.blas.gemm_bf16_nt_f32(
+                    self.stream,
+                    self.gs.im2col_bf16.slice(..n),
+                    w.as_view(),
+                    out.slice_mut(..),
+                    t_out,
+                    *out_features,
+                    *in_features,
+                )?;
+                *out_features
+            }
+            MatrixWeight::Int8 {
+                q,
+                scales,
+                out_features,
+                k_pad,
+                ..
+            } => {
+                gpu::grow(self.stream, &mut self.gs.im2col_i8, t_out * *k_pad)?;
+                gpu::grow(self.stream, &mut self.gs.row_scales, t_out)?;
+                ops::im2col_quant_i8(
+                    self.stream,
+                    x,
+                    self.gs.im2col_i8.slice_mut(..t_out * *k_pad),
+                    self.gs.row_scales.slice_mut(..t_out),
+                    t_in,
+                    t_out,
+                    layer.c_in,
+                    layer.kernel,
+                    layer.stride,
+                    layer.pad,
+                    layer.dil,
+                    *k_pad,
+                )?;
+                ops::gemm_w8a8_i8_f32(
+                    self.stream,
+                    self.gs.im2col_i8.slice(..t_out * *k_pad),
+                    self.gs.row_scales.slice(..t_out),
+                    q.as_view(),
+                    scales.as_view(),
+                    bias,
+                    res,
+                    out,
+                    t_out,
+                    *out_features,
+                    *k_pad,
+                )?;
+                return Ok(t_out);
+            }
+        };
+        if bias.is_some() {
+            ops::add_bias_act(
+                self.stream,
+                out.slice_mut(..),
+                bias,
+                t_out,
+                out_features,
+                0,
+                0.0,
+            )?;
+        }
+        if let Some(r) = res {
+            ops::add_scaled_inplace(self.stream, out, r, t_out * out_features, 1.0)?;
+        }
+        Ok(t_out)
+    }
+
+    fn conv_transpose1d(
+        &mut self,
+        col_f32: &mut DeviceBuf<f32>,
+        x: DeviceView<'_, f32>,
+        layer: &ConvTranspose1dLayer,
+        out: DeviceViewMut<'_, f32>,
+        t_in: usize,
+    ) -> Result<usize> {
+        let t_out = (t_in - 1) * layer.stride - 2 * layer.pad + layer.kernel;
+        let col_cols = layer.kernel * layer.c_out;
+        let n = t_in * col_cols;
+        gpu::grow(self.stream, col_f32, n)?;
+        // Step 1: GEMM x [t_in, c_in] @ w_col [kernel * c_out, c_in]^T -> col_f32 [t_in, kernel * c_out]
+        self.matrix_gemm(
+            x,
+            &layer.weight,
+            None,
+            None,
+            col_f32.slice_mut(..n),
+            t_in,
             0,
             0.0,
         )?;
-        return Ok(t_out);
-    }
-
-    match &layer.weight {
-        MatrixWeight::Fp32 {
-            w,
-            out_features,
-            in_features,
-        } => {
-            gpu::grow(stream, &mut gs.im2col_f32, t_out * *in_features)?;
-            ops::im2col_f32(
-                stream,
-                x,
-                gs.im2col_f32.slice_mut(..t_out * *in_features),
-                t_in,
-                t_out,
-                layer.c_in,
-                layer.kernel,
-                layer.stride,
-                layer.pad,
-                layer.dil,
-                *in_features,
-            )?;
-            blas.sgemm_nt(
-                stream,
-                gs.im2col_f32.slice(..t_out * *in_features),
-                w.as_view(),
-                out.slice_mut(..),
-                t_out,
-                *out_features,
-                *in_features,
-            )?;
-            if bias.is_some() {
-                ops::add_bias_act(
-                    stream,
-                    out.slice_mut(..),
-                    bias,
-                    t_out,
-                    *out_features,
-                    0,
-                    0.0,
-                )?;
-            }
-            if let Some(r) = res {
-                ops::add_scaled_inplace(stream, out.slice_mut(..), r, t_out * *out_features, 1.0)?;
-            }
-        }
-        MatrixWeight::Bf16 {
-            w,
-            out_features,
-            in_features,
-        } => {
-            gpu::grow(stream, &mut gs.im2col_bf16, t_out * *in_features)?;
-            ops::im2col_bf16(
-                stream,
-                x,
-                gs.im2col_bf16.slice_mut(..t_out * *in_features),
-                t_in,
-                t_out,
-                layer.c_in,
-                layer.kernel,
-                layer.stride,
-                layer.pad,
-                layer.dil,
-                *in_features,
-            )?;
-            blas.gemm_bf16_nt_f32(
-                stream,
-                gs.im2col_bf16.slice(..t_out * *in_features),
-                w.as_view(),
-                out.slice_mut(..),
-                t_out,
-                *out_features,
-                *in_features,
-            )?;
-            if bias.is_some() {
-                ops::add_bias_act(
-                    stream,
-                    out.slice_mut(..),
-                    bias,
-                    t_out,
-                    *out_features,
-                    0,
-                    0.0,
-                )?;
-            }
-            if let Some(r) = res {
-                ops::add_scaled_inplace(stream, out.slice_mut(..), r, t_out * *out_features, 1.0)?;
-            }
-        }
-        MatrixWeight::Int8 {
-            q,
-            scales,
-            out_features,
-            k_pad,
-            ..
-        } => {
-            gpu::grow(stream, &mut gs.im2col_i8, t_out * *k_pad)?;
-            gpu::grow(stream, &mut gs.row_scales, t_out)?;
-            ops::im2col_quant_i8(
-                stream,
-                x,
-                gs.im2col_i8.slice_mut(..t_out * *k_pad),
-                gs.row_scales.slice_mut(..t_out),
-                t_in,
-                t_out,
-                layer.c_in,
-                layer.kernel,
-                layer.stride,
-                layer.pad,
-                layer.dil,
-                *k_pad,
-            )?;
-            ops::gemm_w8a8_i8_f32(
-                stream,
-                gs.im2col_i8.slice(..t_out * *k_pad),
-                gs.row_scales.slice(..t_out),
-                q.as_view(),
-                scales.as_view(),
-                bias,
-                res,
-                out.slice_mut(..),
-                t_out,
-                *out_features,
-                *k_pad,
-            )?;
-        }
-    }
-    Ok(t_out)
-}
-
-fn run_conv_transpose1d(
-    stream: &Stream,
-    blas: &BlasContext,
-    gs: &mut GemmScratch,
-    x: DeviceView<'_, f32>,
-    layer: &ConvTranspose1dLayer,
-    out: DeviceViewMut<'_, f32>,
-    t_in: usize,
-) -> Result<usize> {
-    let t_out = (t_in - 1) * layer.stride - 2 * layer.pad + layer.kernel;
-    let col_cols = layer.kernel * layer.c_out;
-    gpu::grow(stream, &mut gs.col_f32, t_in * col_cols)?;
-
-    // Step 1: GEMM x [t_in, c_in] @ w_col [kernel * c_out, c_in]^T -> col_f32 [t_in, kernel * c_out]
-    match &layer.weight {
-        MatrixWeight::Fp32 {
-            w,
-            out_features,
-            in_features,
-        } => {
-            blas.sgemm_nt(
-                stream,
-                x,
-                w.as_view(),
-                gs.col_f32.slice_mut(..t_in * *out_features),
-                t_in,
-                *out_features,
-                *in_features,
-            )?;
-        }
-        MatrixWeight::Bf16 {
-            w,
-            out_features,
-            in_features,
-        } => {
-            gpu::grow(stream, &mut gs.im2col_bf16, t_in * *in_features)?;
-            ops::cast_f32_to_bf16(
-                stream,
-                x,
-                gs.im2col_bf16.slice_mut(..t_in * *in_features),
-                t_in * *in_features,
-            )?;
-            blas.gemm_bf16_nt_f32(
-                stream,
-                gs.im2col_bf16.slice(..t_in * *in_features),
-                w.as_view(),
-                gs.col_f32.slice_mut(..t_in * *out_features),
-                t_in,
-                *out_features,
-                *in_features,
-            )?;
-        }
-        MatrixWeight::Int8 {
-            q,
-            scales,
-            out_features,
-            in_features,
-            k_pad,
-        } => {
-            gpu::grow(stream, &mut gs.im2col_i8, t_in * *k_pad)?;
-            gpu::grow(stream, &mut gs.row_scales, t_in)?;
-            ops::quantize_rows_i8(
-                stream,
-                x,
-                gs.im2col_i8.slice_mut(..t_in * *k_pad),
-                gs.row_scales.slice_mut(..t_in),
-                t_in,
-                *in_features,
-                *k_pad,
-            )?;
-            ops::gemm_w8a8_i8_f32(
-                stream,
-                gs.im2col_i8.slice(..t_in * *k_pad),
-                gs.row_scales.slice(..t_in),
-                q.as_view(),
-                scales.as_view(),
-                None,
-                None,
-                gs.col_f32.slice_mut(..t_in * *out_features),
-                t_in,
-                *out_features,
-                *k_pad,
-            )?;
-        }
-    }
-
-    // Step 2: output-stationary col2im + bias
-    ops::col2im_f32(
-        stream,
-        gs.col_f32.slice(..t_in * col_cols),
-        layer.bias.as_ref().map(|b| b.as_view()),
-        out,
-        t_in,
-        t_out,
-        layer.c_out,
-        layer.kernel,
-        layer.stride,
-        layer.pad,
-    )?;
-    Ok(t_out)
-}
-
-fn run_bilstm(
-    stream: &Stream,
-    blas: &BlasContext,
-    ls: &mut LstmScratch,
-    x: DeviceView<'_, f32>,
-    layer: &BiLstmLayer,
-    out: DeviceViewMut<'_, f32>,
-    seq_len: usize,
-) -> Result<()> {
-    gpu::grow(stream, &mut ls.ih_fwd, seq_len * 1024)?;
-    gpu::grow(stream, &mut ls.ih_bwd, seq_len * 1024)?;
-    blas.sgemm_nt(
-        stream,
-        x.slice(..),
-        layer.w_ih_fwd.as_view(),
-        ls.ih_fwd.slice_mut(..seq_len * 1024),
-        seq_len,
-        1024,
-        layer.in_dim,
-    )?;
-    ops::add_bias_act(
-        stream,
-        ls.ih_fwd.slice_mut(..seq_len * 1024),
-        Some(layer.bias_fwd.as_view()),
-        seq_len,
-        1024,
-        0,
-        0.0,
-    )?;
-    blas.sgemm_nt(
-        stream,
-        x,
-        layer.w_ih_bwd.as_view(),
-        ls.ih_bwd.slice_mut(..seq_len * 1024),
-        seq_len,
-        1024,
-        layer.in_dim,
-    )?;
-    ops::add_bias_act(
-        stream,
-        ls.ih_bwd.slice_mut(..seq_len * 1024),
-        Some(layer.bias_bwd.as_view()),
-        seq_len,
-        1024,
-        0,
-        0.0,
-    )?;
-    ops::bilstm_h256(
-        stream,
-        ls.ih_fwd.slice(..seq_len * 1024),
-        ls.ih_bwd.slice(..seq_len * 1024),
-        layer.w_hh_fwd.as_view(),
-        layer.w_hh_bwd.as_view(),
-        ls.h_a.as_view_mut(),
-        ls.h_b.as_view_mut(),
-        ls.c.as_view_mut(),
-        out,
-        seq_len,
-    )
-}
-
-fn run_adain_fc(
-    stream: &Stream,
-    blas: &BlasContext,
-    adain: &mut AdainScratch,
-    style_128: &DeviceView<'_, f32>,
-    fc: &AdaInFc,
-) -> Result<()> {
-    let out_c = fc.channels * 2;
-    blas.sgemm_nt(
-        stream,
-        style_128.slice(..),
-        fc.weight.as_view(),
-        adain.gamma_beta.slice_mut(..out_c),
-        1,
-        out_c,
-        128,
-    )?;
-    ops::add_bias_act(
-        stream,
-        adain.gamma_beta.slice_mut(..out_c),
-        Some(fc.bias.as_view()),
-        1,
-        out_c,
-        0,
-        0.0,
-    )
-}
-
-/// Runs `AdainResBlk1d`: input in `x` (`[t_in, dim_in]`), writes output to `out` (`[t_out, dim_out]`),
-/// using `tmp_a` and `tmp_b` as scratch.
-fn run_adain_resblk1d(
-    stream: &Stream,
-    blas: &BlasContext,
-    gs: &mut GemmScratch,
-    adain: &mut AdainScratch,
-    x: DeviceView<'_, f32>,
-    style_128: &DeviceView<'_, f32>,
-    blk: &AdainResBlk1dWeights,
-    tmp_a: &mut DeviceBuf<f32>,
-    tmp_b: &mut DeviceBuf<f32>,
-    mut out: DeviceViewMut<'_, f32>,
-    t_in: usize,
-) -> Result<usize> {
-    let t_out = if blk.upsample { 2 * t_in } else { t_in };
-
-    // Residual branch: norm1 + LeakyReLU(0.2) -> tmp_a [t_in, dim_in]
-    run_adain_fc(stream, blas, adain, style_128, &blk.norm1)?;
-    ops::adain1d_act(
-        stream,
-        x.slice(..),
-        adain.gamma_beta.slice(..blk.dim_in * 2),
-        None,
-        adain.partials.as_view_mut(),
-        adain.mean.slice_mut(..blk.dim_in),
-        adain.inv_std.slice_mut(..blk.dim_in),
-        tmp_a.slice_mut(..t_in * blk.dim_in),
-        t_in,
-        blk.dim_in,
-        1, // LeakyReLU
-        0.2,
-    )?;
-
-    // Optional depthwise ConvTranspose1d pool (upsample): tmp_a -> tmp_b [t_out, dim_in]
-    if let Some((pw, pb)) = &blk.pool {
-        ops::depthwise_conv_transpose1d_s2_k3(
-            stream,
-            tmp_a.slice(..t_in * blk.dim_in),
-            pw.as_view(),
-            Some(pb.as_view()),
-            tmp_b.slice_mut(..t_out * blk.dim_in),
+        // Step 2: output-stationary col2im + bias
+        ops::col2im_f32(
+            self.stream,
+            col_f32.slice(..n),
+            layer.bias.as_ref().map(|b| b.as_view()),
+            out,
             t_in,
-            blk.dim_in,
+            t_out,
+            layer.c_out,
+            layer.kernel,
+            layer.stride,
+            layer.pad,
         )?;
-        // conv1: tmp_b [t_out, dim_in] -> tmp_a [t_out, dim_out]
-        run_conv1d(
-            stream,
-            blas,
-            gs,
-            tmp_b.slice(..t_out * blk.dim_in),
-            &blk.conv1,
+        Ok(t_out)
+    }
+
+    fn bilstm(
+        &mut self,
+        x: DeviceView<'_, f32>,
+        layer: &BiLstmLayer,
+        out: DeviceViewMut<'_, f32>,
+        seq_len: usize,
+    ) -> Result<()> {
+        let n = seq_len * 1024;
+        gpu::grow(self.stream, &mut self.ls.ih_fwd, n)?;
+        gpu::grow(self.stream, &mut self.ls.ih_bwd, n)?;
+        for (w, b, dst) in [
+            (&layer.w_ih_fwd, &layer.bias_fwd, &mut self.ls.ih_fwd),
+            (&layer.w_ih_bwd, &layer.bias_bwd, &mut self.ls.ih_bwd),
+        ] {
+            self.blas.sgemm_nt(
+                self.stream,
+                x.slice(..),
+                w.as_view(),
+                dst.slice_mut(..n),
+                seq_len,
+                1024,
+                layer.in_dim,
+            )?;
+            ops::add_bias_act(
+                self.stream,
+                dst.slice_mut(..n),
+                Some(b.as_view()),
+                seq_len,
+                1024,
+                0,
+                0.0,
+            )?;
+        }
+        ops::bilstm_h256(
+            self.stream,
+            self.ls.ih_fwd.slice(..n),
+            self.ls.ih_bwd.slice(..n),
+            layer.w_hh_fwd.as_view(),
+            layer.w_hh_bwd.as_view(),
+            self.ls.h_a.as_view_mut(),
+            self.ls.h_b.as_view_mut(),
+            self.ls.c.as_view_mut(),
+            out,
+            seq_len,
+        )
+    }
+
+    fn adain_fc(&mut self, style_128: &DeviceView<'_, f32>, fc: &AdaInFc) -> Result<()> {
+        let out_c = fc.channels * 2;
+        self.blas.sgemm_nt(
+            self.stream,
+            style_128.slice(..),
+            fc.weight.as_view(),
+            self.adain.gamma_beta.slice_mut(..out_c),
+            1,
+            out_c,
+            128,
+        )?;
+        ops::add_bias_act(
+            self.stream,
+            self.adain.gamma_beta.slice_mut(..out_c),
+            Some(fc.bias.as_view()),
+            1,
+            out_c,
+            0,
+            0.0,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn adain_norm_act(
+        &mut self,
+        x: DeviceView<'_, f32>,
+        style_128: &DeviceView<'_, f32>,
+        fc: &AdaInFc,
+        alpha: Option<DeviceView<'_, f32>>,
+        out: DeviceViewMut<'_, f32>,
+        t_len: usize,
+        act: i32,
+        slope: f32,
+    ) -> Result<()> {
+        let ch = fc.channels;
+        self.adain_fc(style_128, fc)?;
+        ops::adain1d_act(
+            self.stream,
+            x,
+            self.adain.gamma_beta.slice(..ch * 2),
+            alpha,
+            self.adain.partials.as_view_mut(),
+            self.adain.mean.slice_mut(..ch),
+            self.adain.inv_std.slice_mut(..ch),
+            out,
+            t_len,
+            ch,
+            act,
+            slope,
+        )
+    }
+
+    /// Runs `AdainResBlk1d`: input in `x` (`[t_in, dim_in]`), writes output to `out` (`[t_out, dim_out]`),
+    /// using `tmp_a` and `tmp_b` as scratch.
+    #[allow(clippy::too_many_arguments)]
+    fn adain_resblk1d(
+        &mut self,
+        x: DeviceView<'_, f32>,
+        style_128: &DeviceView<'_, f32>,
+        blk: &AdainResBlk1dWeights,
+        tmp_a: &mut DeviceBuf<f32>,
+        tmp_b: &mut DeviceBuf<f32>,
+        mut out: DeviceViewMut<'_, f32>,
+        t_in: usize,
+    ) -> Result<usize> {
+        let t_out = if blk.upsample { 2 * t_in } else { t_in };
+        let n_in = t_in * blk.dim_in;
+        let n_out = t_out * blk.dim_out;
+
+        // Residual branch: norm1 + LeakyReLU(0.2) -> tmp_a [t_in, dim_in]
+        self.adain_norm_act(
+            x.slice(..),
+            style_128,
+            &blk.norm1,
             None,
-            tmp_a.slice_mut(..t_out * blk.dim_out),
+            tmp_a.slice_mut(..n_in),
+            t_in,
+            1,
+            0.2,
+        )?;
+
+        // Optional depthwise ConvTranspose1d pool (upsample) + conv1 -> tmp_a [t_out, dim_out]
+        if let Some((pw, pb)) = &blk.pool {
+            let n_up = t_out * blk.dim_in;
+            ops::depthwise_conv_transpose1d_s2_k3(
+                self.stream,
+                tmp_a.slice(..n_in),
+                pw.as_view(),
+                Some(pb.as_view()),
+                tmp_b.slice_mut(..n_up),
+                t_in,
+                blk.dim_in,
+            )?;
+            self.conv1d(
+                tmp_b.slice(..n_up),
+                &blk.conv1,
+                None,
+                tmp_a.slice_mut(..n_out),
+                t_out,
+            )?;
+        } else {
+            self.conv1d(
+                tmp_a.slice(..n_in),
+                &blk.conv1,
+                None,
+                tmp_b.slice_mut(..n_out),
+                t_in,
+            )?;
+            gpu::copy(self.stream, tmp_b.slice(..n_out), tmp_a.slice_mut(..n_out))?;
+        }
+
+        // norm2 + LeakyReLU(0.2) -> tmp_b, conv2 -> tmp_a [t_out, dim_out]
+        self.adain_norm_act(
+            tmp_a.slice(..n_out),
+            style_128,
+            &blk.norm2,
+            None,
+            tmp_b.slice_mut(..n_out),
+            t_out,
+            1,
+            0.2,
+        )?;
+        self.conv1d(
+            tmp_b.slice(..n_out),
+            &blk.conv2,
+            None,
+            tmp_a.slice_mut(..n_out),
             t_out,
         )?;
-    } else {
-        // conv1: tmp_a [t_in, dim_in] -> tmp_b [t_in, dim_out], then copy/swap
-        run_conv1d(
-            stream,
-            blas,
-            gs,
-            tmp_a.slice(..t_in * blk.dim_in),
-            &blk.conv1,
-            None,
-            tmp_b.slice_mut(..t_out * blk.dim_out),
-            t_in,
-        )?;
-        gpu::copy(
-            stream,
-            tmp_b.slice(..t_out * blk.dim_out),
-            tmp_a.slice_mut(..t_out * blk.dim_out),
-        )?;
-    }
 
-    // norm2 + LeakyReLU(0.2): tmp_a -> tmp_b [t_out, dim_out]
-    run_adain_fc(stream, blas, adain, style_128, &blk.norm2)?;
-    ops::adain1d_act(
-        stream,
-        tmp_a.slice(..t_out * blk.dim_out),
-        adain.gamma_beta.slice(..blk.dim_out * 2),
-        None,
-        adain.partials.as_view_mut(),
-        adain.mean.slice_mut(..blk.dim_out),
-        adain.inv_std.slice_mut(..blk.dim_out),
-        tmp_b.slice_mut(..t_out * blk.dim_out),
-        t_out,
-        blk.dim_out,
-        1,
-        0.2,
-    )?;
-
-    // conv2: tmp_b -> tmp_a [t_out, dim_out] (residual result is now in tmp_a)
-    run_conv1d(
-        stream,
-        blas,
-        gs,
-        tmp_b.slice(..t_out * blk.dim_out),
-        &blk.conv2,
-        None,
-        tmp_a.slice_mut(..t_out * blk.dim_out),
-        t_out,
-    )?;
-
-    // Shortcut branch -> out [t_out, dim_out]
-    if blk.upsample {
-        if let Some(c1x1) = &blk.conv1x1 {
-            // nearest_upsample2x(x) -> tmp_b [t_out, dim_in], conv1x1 -> out [t_out, dim_out]
+        // Shortcut branch -> out [t_out, dim_out]
+        if blk.upsample {
             ops::nearest_upsample2x(
-                stream,
+                self.stream,
                 x,
                 tmp_b.slice_mut(..t_out * blk.dim_in),
                 t_in,
                 blk.dim_in,
             )?;
-            run_matrix_gemm(
-                stream,
-                blas,
-                gs,
-                tmp_b.slice(..t_out * blk.dim_in),
+            if let Some(c1x1) = &blk.conv1x1 {
+                self.matrix_gemm(
+                    tmp_b.slice(..t_out * blk.dim_in),
+                    &c1x1.weight,
+                    None,
+                    None,
+                    out.slice_mut(..),
+                    t_out,
+                    0,
+                    0.0,
+                )?;
+                ops::add_scaled_inplace(self.stream, out, tmp_a.slice(..n_out), n_out, RSQRT2)?;
+            } else {
+                ops::add_scaled(
+                    self.stream,
+                    tmp_a.slice(..n_out),
+                    tmp_b.slice(..n_out),
+                    out,
+                    n_out,
+                    RSQRT2,
+                )?;
+            }
+        } else if let Some(c1x1) = &blk.conv1x1 {
+            self.matrix_gemm(
+                x,
                 &c1x1.weight,
                 None,
                 None,
-                out.slice_mut(..),
+                tmp_b.slice_mut(..n_out),
                 t_out,
                 0,
                 0.0,
             )?;
-            ops::add_scaled_inplace(
-                stream,
+            ops::add_scaled(
+                self.stream,
+                tmp_a.slice(..n_out),
+                tmp_b.slice(..n_out),
                 out,
-                tmp_a.slice(..t_out * blk.dim_out),
-                t_out * blk.dim_out,
+                n_out,
                 RSQRT2,
             )?;
         } else {
-            ops::nearest_upsample2x(
-                stream,
-                x,
-                tmp_b.slice_mut(..t_out * blk.dim_out),
-                t_in,
-                blk.dim_out,
-            )?;
-            ops::add_scaled(
-                stream,
-                tmp_a.slice(..t_out * blk.dim_out),
-                tmp_b.slice(..t_out * blk.dim_out),
-                out,
-                t_out * blk.dim_out,
-                RSQRT2,
-            )?;
+            ops::add_scaled(self.stream, tmp_a.slice(..n_out), x, out, n_out, RSQRT2)?;
         }
-    } else if let Some(c1x1) = &blk.conv1x1 {
-        run_matrix_gemm(
-            stream,
-            blas,
-            gs,
-            x,
-            &c1x1.weight,
-            None,
-            None,
-            tmp_b.slice_mut(..t_out * blk.dim_out),
-            t_out,
-            0,
+        Ok(t_out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn adain_resblock1_stage(
+        &mut self,
+        stage: &ResBlock1Stage,
+        style_128: &DeviceView<'_, f32>,
+        src: DeviceView<'_, f32>,
+        tmp_a: &mut DeviceBuf<f32>,
+        dst: &mut DeviceBuf<f32>,
+        t_len: usize,
+        n: usize,
+    ) -> Result<()> {
+        self.adain_norm_act(
+            src.slice(..),
+            style_128,
+            &stage.adain1,
+            Some(stage.alpha1.as_view()),
+            tmp_a.slice_mut(..n),
+            t_len,
+            2,
             0.0,
         )?;
-        ops::add_scaled(
-            stream,
-            tmp_a.slice(..t_out * blk.dim_out),
-            tmp_b.slice(..t_out * blk.dim_out),
-            out,
-            t_out * blk.dim_out,
-            RSQRT2,
+        self.conv1d(
+            tmp_a.slice(..n),
+            &stage.conv1,
+            None,
+            dst.slice_mut(..n),
+            t_len,
         )?;
-    } else {
-        ops::add_scaled(
-            stream,
-            tmp_a.slice(..t_out * blk.dim_out),
-            x,
-            out,
-            t_out * blk.dim_out,
-            RSQRT2,
+        self.adain_norm_act(
+            dst.slice(..n),
+            style_128,
+            &stage.adain2,
+            Some(stage.alpha2.as_view()),
+            tmp_a.slice_mut(..n),
+            t_len,
+            2,
+            0.0,
         )?;
+        self.conv1d(
+            tmp_a.slice(..n),
+            &stage.conv2,
+            Some(src),
+            dst.slice_mut(..n),
+            t_len,
+        )?;
+        Ok(())
     }
-    Ok(t_out)
-}
 
-/// Runs `AdaINResBlock1`: reads `src` (`[t_len, channels]`), writes output to `out` (`[t_len, channels]`),
-/// using `tmp_a` and `tmp_b` as scratch with zero intermediate buffer copies!
-fn run_adain_resblock1(
-    stream: &Stream,
-    blas: &BlasContext,
-    gs: &mut GemmScratch,
-    adain: &mut AdainScratch,
-    src: DeviceView<'_, f32>,
-    out: &mut DeviceBuf<f32>,
-    style_128: &DeviceView<'_, f32>,
-    rb: &AdaInResBlock1Weights,
-    tmp_a: &mut DeviceBuf<f32>,
-    tmp_b: &mut DeviceBuf<f32>,
-    t_len: usize,
-) -> Result<()> {
-    let ch = rb.channels;
-    let n = t_len * ch;
-
-    // Iteration 0: src -> tmp_a -> tmp_b -> tmp_a -> out (+ src)
-    run_adain_fc(stream, blas, adain, style_128, &rb.adain1[0])?;
-    ops::adain1d_act(
-        stream,
-        src.slice(..),
-        adain.gamma_beta.slice(..ch * 2),
-        Some(rb.alpha1[0].as_view()),
-        adain.partials.as_view_mut(),
-        adain.mean.slice_mut(..ch),
-        adain.inv_std.slice_mut(..ch),
-        tmp_a.slice_mut(..n),
-        t_len,
-        ch,
-        2,
-        0.0,
-    )?;
-    run_conv1d(
-        stream,
-        blas,
-        gs,
-        tmp_a.slice(..n),
-        &rb.convs1[0],
-        None,
-        tmp_b.slice_mut(..n),
-        t_len,
-    )?;
-    run_adain_fc(stream, blas, adain, style_128, &rb.adain2[0])?;
-    ops::adain1d_act(
-        stream,
-        tmp_b.slice(..n),
-        adain.gamma_beta.slice(..ch * 2),
-        Some(rb.alpha2[0].as_view()),
-        adain.partials.as_view_mut(),
-        adain.mean.slice_mut(..ch),
-        adain.inv_std.slice_mut(..ch),
-        tmp_a.slice_mut(..n),
-        t_len,
-        ch,
-        2,
-        0.0,
-    )?;
-    run_conv1d(
-        stream,
-        blas,
-        gs,
-        tmp_a.slice(..n),
-        &rb.convs2[0],
-        Some(src),
-        out.slice_mut(..n),
-        t_len,
-    )?;
-
-    // Iteration 1: out -> tmp_a -> tmp_b -> tmp_a -> tmp_b (+ out)
-    run_adain_fc(stream, blas, adain, style_128, &rb.adain1[1])?;
-    ops::adain1d_act(
-        stream,
-        out.slice(..n),
-        adain.gamma_beta.slice(..ch * 2),
-        Some(rb.alpha1[1].as_view()),
-        adain.partials.as_view_mut(),
-        adain.mean.slice_mut(..ch),
-        adain.inv_std.slice_mut(..ch),
-        tmp_a.slice_mut(..n),
-        t_len,
-        ch,
-        2,
-        0.0,
-    )?;
-    run_conv1d(
-        stream,
-        blas,
-        gs,
-        tmp_a.slice(..n),
-        &rb.convs1[1],
-        None,
-        tmp_b.slice_mut(..n),
-        t_len,
-    )?;
-    run_adain_fc(stream, blas, adain, style_128, &rb.adain2[1])?;
-    ops::adain1d_act(
-        stream,
-        tmp_b.slice(..n),
-        adain.gamma_beta.slice(..ch * 2),
-        Some(rb.alpha2[1].as_view()),
-        adain.partials.as_view_mut(),
-        adain.mean.slice_mut(..ch),
-        adain.inv_std.slice_mut(..ch),
-        tmp_a.slice_mut(..n),
-        t_len,
-        ch,
-        2,
-        0.0,
-    )?;
-    run_conv1d(
-        stream,
-        blas,
-        gs,
-        tmp_a.slice(..n),
-        &rb.convs2[1],
-        Some(out.slice(..n)),
-        tmp_b.slice_mut(..n),
-        t_len,
-    )?;
-
-    // Iteration 2: tmp_b -> tmp_a -> out -> tmp_a -> out (+ tmp_b)
-    run_adain_fc(stream, blas, adain, style_128, &rb.adain1[2])?;
-    ops::adain1d_act(
-        stream,
-        tmp_b.slice(..n),
-        adain.gamma_beta.slice(..ch * 2),
-        Some(rb.alpha1[2].as_view()),
-        adain.partials.as_view_mut(),
-        adain.mean.slice_mut(..ch),
-        adain.inv_std.slice_mut(..ch),
-        tmp_a.slice_mut(..n),
-        t_len,
-        ch,
-        2,
-        0.0,
-    )?;
-    run_conv1d(
-        stream,
-        blas,
-        gs,
-        tmp_a.slice(..n),
-        &rb.convs1[2],
-        None,
-        out.slice_mut(..n),
-        t_len,
-    )?;
-    run_adain_fc(stream, blas, adain, style_128, &rb.adain2[2])?;
-    ops::adain1d_act(
-        stream,
-        out.slice(..n),
-        adain.gamma_beta.slice(..ch * 2),
-        Some(rb.alpha2[2].as_view()),
-        adain.partials.as_view_mut(),
-        adain.mean.slice_mut(..ch),
-        adain.inv_std.slice_mut(..ch),
-        tmp_a.slice_mut(..n),
-        t_len,
-        ch,
-        2,
-        0.0,
-    )?;
-    run_conv1d(
-        stream,
-        blas,
-        gs,
-        tmp_a.slice(..n),
-        &rb.convs2[2],
-        Some(tmp_b.slice(..n)),
-        out.slice_mut(..n),
-        t_len,
-    )?;
-    Ok(())
+    /// Runs `AdaINResBlock1`: reads `src` (`[t_len, channels]`), writes output to `out` (`[t_len, channels]`),
+    /// using `tmp_a` and `tmp_b` as scratch with zero intermediate buffer copies.
+    #[allow(clippy::too_many_arguments)]
+    fn adain_resblock1(
+        &mut self,
+        src: DeviceView<'_, f32>,
+        out: &mut DeviceBuf<f32>,
+        style_128: &DeviceView<'_, f32>,
+        rb: &AdaInResBlock1Weights,
+        tmp_a: &mut DeviceBuf<f32>,
+        tmp_b: &mut DeviceBuf<f32>,
+        t_len: usize,
+    ) -> Result<()> {
+        let n = t_len * rb.channels;
+        self.adain_resblock1_stage(&rb.stages[0], style_128, src, tmp_a, out, t_len, n)?;
+        self.adain_resblock1_stage(
+            &rb.stages[1],
+            style_128,
+            out.slice(..n),
+            tmp_a,
+            tmp_b,
+            t_len,
+            n,
+        )?;
+        self.adain_resblock1_stage(
+            &rb.stages[2],
+            style_128,
+            tmp_b.slice(..n),
+            tmp_a,
+            out,
+            t_len,
+            n,
+        )
+    }
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -1084,20 +885,32 @@ impl KokoroEngine {
         let blas = &self.blas;
         let w = &self.weights;
         let s = &mut self.scratch;
+        let mut cx = Ctx {
+            stream,
+            blas,
+            gs: &mut s.gemm,
+            adain: &mut s.adain,
+            ls: &mut s.lstm,
+        };
 
         static PROFILE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let prof = *PROFILE.get_or_init(|| std::env::var_os("MURMUR_PROFILE").is_some());
         let mut t_mark = std::time::Instant::now();
         let mut prof_parts: Vec<(&'static str, f64)> = Vec::new();
-        macro_rules! mark {
-            ($name:literal) => {
-                if prof {
-                    stream.synchronize()?;
-                    prof_parts.push(($name, t_mark.elapsed().as_secs_f64() * 1000.0));
-                    t_mark = std::time::Instant::now();
-                }
-            };
-        }
+        let mut mark = |name: &'static str| -> Result<()> {
+            if prof {
+                stream.synchronize()?;
+                prof_parts.push((name, t_mark.elapsed().as_secs_f64() * 1000.0));
+                t_mark = std::time::Instant::now();
+            }
+            Ok(())
+        };
+        let snap = |v: DeviceView<'_, f32>| -> Result<Option<Vec<f32>>> {
+            let len = v.len();
+            capture_trace
+                .then(|| gpu::download(stream, v, len))
+                .transpose()
+        };
 
         gpu::write(stream, &ids, s.ids.slice_mut(..seq_len))?;
         gpu::write(stream, ref_s, s.style.as_view_mut())?;
@@ -1117,52 +930,26 @@ impl KokoroEngine {
             seq_len,
             1e-12,
         )?;
-        run_linear(
-            stream,
-            blas,
-            &mut s.gemm,
+        cx.linear(
             s.albert_tmp.slice(..seq_len * 128),
             &w.bert.map_in,
             s.albert_x.slice_mut(..seq_len * 768),
             seq_len,
-            0,
-            0.0,
         )?;
 
         for _ in 0..w.bert.num_layers {
-            run_linear(
-                stream,
-                blas,
-                &mut s.gemm,
-                s.albert_x.slice(..seq_len * 768),
-                &w.bert.q_proj,
-                s.albert_q.slice_mut(..seq_len * 768),
-                seq_len,
-                0,
-                0.0,
-            )?;
-            run_linear(
-                stream,
-                blas,
-                &mut s.gemm,
-                s.albert_x.slice(..seq_len * 768),
-                &w.bert.k_proj,
-                s.albert_k.slice_mut(..seq_len * 768),
-                seq_len,
-                0,
-                0.0,
-            )?;
-            run_linear(
-                stream,
-                blas,
-                &mut s.gemm,
-                s.albert_x.slice(..seq_len * 768),
-                &w.bert.v_proj,
-                s.albert_v.slice_mut(..seq_len * 768),
-                seq_len,
-                0,
-                0.0,
-            )?;
+            for (proj, dst) in [
+                (&w.bert.q_proj, &mut s.albert_q),
+                (&w.bert.k_proj, &mut s.albert_k),
+                (&w.bert.v_proj, &mut s.albert_v),
+            ] {
+                cx.linear(
+                    s.albert_x.slice(..seq_len * 768),
+                    proj,
+                    dst.slice_mut(..seq_len * 768),
+                    seq_len,
+                )?;
+            }
             ops::albert_mha(
                 stream,
                 s.albert_q.slice(..seq_len * 768),
@@ -1172,16 +959,11 @@ impl KokoroEngine {
                 seq_len,
                 768,
             )?;
-            run_linear(
-                stream,
-                blas,
-                &mut s.gemm,
+            cx.linear(
                 s.albert_attn.slice(..seq_len * 768),
                 &w.bert.o_proj,
                 s.albert_tmp.slice_mut(..seq_len * 768),
                 seq_len,
-                0,
-                0.0,
             )?;
             ops::layernorm_add_inplace(
                 stream,
@@ -1194,27 +976,18 @@ impl KokoroEngine {
                 1e-12,
                 0.0,
             )?;
-            run_linear(
-                stream,
-                blas,
-                &mut s.gemm,
+            cx.linear_act(
                 s.albert_x.slice(..seq_len * 768),
                 &w.bert.ffn,
                 s.albert_tmp.slice_mut(..seq_len * 2048),
                 seq_len,
                 1, // gelu_new
-                0.0,
             )?;
-            run_linear(
-                stream,
-                blas,
-                &mut s.gemm,
+            cx.linear(
                 s.albert_tmp.slice(..seq_len * 2048),
                 &w.bert.ffn_out,
                 s.albert_attn.slice_mut(..seq_len * 768),
                 seq_len,
-                0,
-                0.0,
             )?;
             ops::layernorm_add_inplace(
                 stream,
@@ -1228,38 +1001,17 @@ impl KokoroEngine {
                 0.0,
             )?;
         }
-        mark!("albert");
+        mark("albert")?;
 
-        let trace_bert = if capture_trace {
-            Some(gpu::download(
-                stream,
-                s.albert_x.slice(..seq_len * 768),
-                seq_len * 768,
-            )?)
-        } else {
-            None
-        };
+        let trace_bert = snap(s.albert_x.slice(..seq_len * 768))?;
 
-        run_linear(
-            stream,
-            blas,
-            &mut s.gemm,
+        cx.linear(
             s.albert_x.slice(..seq_len * 768),
             &w.bert_encoder,
             s.d_en.slice_mut(..seq_len * 512),
             seq_len,
-            0,
-            0.0,
         )?;
-        let trace_d_en = if capture_trace {
-            Some(gpu::download(
-                stream,
-                s.d_en.slice(..seq_len * 512),
-                seq_len * 512,
-            )?)
-        } else {
-            None
-        };
+        let trace_d_en = snap(s.d_en.slice(..seq_len * 512))?;
 
         // -----------------------------------------------------------------------------------------
         // Stage B: ProsodyPredictor DurationEncoder + Duration projection -> pred_dur [L]
@@ -1275,26 +1027,17 @@ impl KokoroEngine {
         )?;
 
         for i in 0..3 {
-            run_bilstm(
-                stream,
-                blas,
-                &mut s.lstm,
+            cx.bilstm(
                 s.d_buf.slice(..seq_len * 640),
                 &w.predictor.dur_lstms[i],
                 s.albert_tmp.slice_mut(..seq_len * 512),
                 seq_len,
             )?;
-            run_adain_fc(
-                stream,
-                blas,
-                &mut s.adain,
-                &s.style.slice(128..256),
-                &w.predictor.dur_norms[i],
-            )?;
+            cx.adain_fc(&s.style.slice(128..256), &w.predictor.dur_norms[i])?;
             ops::ada_layernorm_concat_style(
                 stream,
                 s.albert_tmp.slice(..seq_len * 512),
-                s.adain.gamma_beta.slice(..1024),
+                cx.adain.gamma_beta.slice(..1024),
                 s.style.slice(128..256),
                 s.d_buf.slice_mut(..seq_len * 640),
                 seq_len,
@@ -1304,35 +1047,19 @@ impl KokoroEngine {
             )?;
         }
 
-        let trace_d = if capture_trace {
-            Some(gpu::download(
-                stream,
-                s.d_buf.slice(..seq_len * 640),
-                seq_len * 640,
-            )?)
-        } else {
-            None
-        };
+        let trace_d = snap(s.d_buf.slice(..seq_len * 640))?;
 
-        run_bilstm(
-            stream,
-            blas,
-            &mut s.lstm,
+        cx.bilstm(
             s.d_buf.slice(..seq_len * 640),
             &w.predictor.lstm,
             s.albert_tmp.slice_mut(..seq_len * 512),
             seq_len,
         )?;
-        run_linear(
-            stream,
-            blas,
-            &mut s.gemm,
+        cx.linear(
             s.albert_tmp.slice(..seq_len * 512),
             &w.predictor.duration_proj,
             s.albert_attn.slice_mut(..seq_len * 50),
             seq_len,
-            0,
-            0.0,
         )?;
         ops::sigmoid_sum_dur(
             stream,
@@ -1344,12 +1071,11 @@ impl KokoroEngine {
         )?;
 
         let pred_dur = gpu::download(stream, s.pred_dur.slice(..seq_len), seq_len)?;
-        let mut frame_to_tok = Vec::with_capacity(pred_dur.iter().map(|&v| v as usize).sum());
-        for (tok_idx, &dur) in pred_dur.iter().enumerate() {
-            for _ in 0..dur.max(1) {
-                frame_to_tok.push(tok_idx as i32);
-            }
-        }
+        let frame_to_tok: Vec<i32> = pred_dur
+            .iter()
+            .enumerate()
+            .flat_map(|(tok_idx, &dur)| std::iter::repeat_n(tok_idx as i32, dur.max(1) as usize))
+            .collect();
         let frames = frame_to_tok.len();
         if frames == 0 {
             return Ok(SynthOutput {
@@ -1370,28 +1096,32 @@ impl KokoroEngine {
         let work_need = (t_stage0 * 256).max(n_frames * 128).max(frames * 2180);
         let res_need = (t_stage0 * 256).max(n_frames * 128);
         gpu::grow(stream, &mut s.frame_to_tok, frames)?;
-        gpu::grow(stream, &mut s.asr, frames * 512)?;
-        gpu::grow(stream, &mut s.asr_res, frames * 64)?;
-        gpu::grow(stream, &mut s.en, frames * 640)?;
-        gpu::grow(stream, &mut s.shared, frames * 512)?;
-        gpu::grow(stream, &mut s.f0_pred, f0_len)?;
-        gpu::grow(stream, &mut s.n_pred, f0_len)?;
-        gpu::grow(stream, &mut s.f0_down, frames)?;
-        gpu::grow(stream, &mut s.n_down, frames)?;
-        gpu::grow(stream, &mut s.phase_low, f0_len * 9)?;
-        gpu::grow(stream, &mut s.har_source, t_audio)?;
-        gpu::grow(stream, &mut s.har, n_frames * 22)?;
-        gpu::grow(stream, &mut s.work0, work_need)?;
-        gpu::grow(stream, &mut s.work1, work_need)?;
-        gpu::grow(stream, &mut s.work2, work_need)?;
-        gpu::grow(stream, &mut s.work3, work_need)?;
-        gpu::grow(stream, &mut s.res_a, res_need)?;
-        gpu::grow(stream, &mut s.res_b, res_need)?;
-        gpu::grow(stream, &mut s.res_c, res_need)?;
-        gpu::grow(stream, &mut s.audio, t_audio)?;
+        for (buf, need) in [
+            (&mut s.asr, frames * 512),
+            (&mut s.asr_res, frames * 64),
+            (&mut s.en, frames * 640),
+            (&mut s.shared, frames * 512),
+            (&mut s.f0_pred, f0_len),
+            (&mut s.n_pred, f0_len),
+            (&mut s.f0_down, frames),
+            (&mut s.n_down, frames),
+            (&mut s.phase_low, f0_len * 9),
+            (&mut s.har_source, t_audio),
+            (&mut s.har, n_frames * 22),
+            (&mut s.work0, work_need),
+            (&mut s.work1, work_need),
+            (&mut s.work2, work_need),
+            (&mut s.work3, work_need),
+            (&mut s.res_a, res_need),
+            (&mut s.res_b, res_need),
+            (&mut s.res_c, res_need),
+            (&mut s.audio, t_audio),
+        ] {
+            gpu::grow(stream, buf, need)?;
+        }
 
         gpu::write(stream, &frame_to_tok, s.frame_to_tok.slice_mut(..frames))?;
-        mark!("dur_enc");
+        mark("dur_enc")?;
 
         // -----------------------------------------------------------------------------------------
         // Stage C: Alignment (`en`) + ProsodyPredictor.F0Ntrain -> F0_pred, N_pred [2F]
@@ -1404,144 +1134,70 @@ impl KokoroEngine {
             frames,
             640,
         )?;
-        run_bilstm(
-            stream,
-            blas,
-            &mut s.lstm,
+        cx.bilstm(
             s.en.slice(..frames * 640),
             &w.predictor.shared,
             s.shared.slice_mut(..frames * 512),
             frames,
         )?;
 
-        // F0 branch
+        // F0 and N branches (identical 3x AdainResBlk1d + 256->1 projection)
         let s_style = s.style.slice(128..256);
-        run_adain_resblk1d(
-            stream,
-            blas,
-            &mut s.gemm,
-            &mut s.adain,
-            s.shared.slice(..frames * 512),
-            &s_style,
-            &w.predictor.f0_blocks[0],
-            &mut s.work2,
-            &mut s.work3,
-            s.work0.slice_mut(..frames * 512),
-            frames,
-        )?;
-        run_adain_resblk1d(
-            stream,
-            blas,
-            &mut s.gemm,
-            &mut s.adain,
-            s.work0.slice(..frames * 512),
-            &s_style,
-            &w.predictor.f0_blocks[1],
-            &mut s.work2,
-            &mut s.work3,
-            s.work1.slice_mut(..f0_len * 256),
-            frames,
-        )?;
-        run_adain_resblk1d(
-            stream,
-            blas,
-            &mut s.gemm,
-            &mut s.adain,
-            s.work1.slice(..f0_len * 256),
-            &s_style,
-            &w.predictor.f0_blocks[2],
-            &mut s.work2,
-            &mut s.work3,
-            s.work0.slice_mut(..f0_len * 256),
-            f0_len,
-        )?;
-        blas.sgemm_nt(
-            stream,
-            s.work0.slice(..f0_len * 256),
-            w.predictor.f0_proj_w.as_view(),
-            s.f0_pred.slice_mut(..f0_len),
-            f0_len,
-            1,
-            256,
-        )?;
-        ops::add_bias_act(
-            stream,
-            s.f0_pred.slice_mut(..f0_len),
-            Some(w.predictor.f0_proj_b.as_view()),
-            f0_len,
-            1,
-            0,
-            0.0,
-        )?;
-
-        // N branch
-        run_adain_resblk1d(
-            stream,
-            blas,
-            &mut s.gemm,
-            &mut s.adain,
-            s.shared.slice(..frames * 512),
-            &s_style,
-            &w.predictor.n_blocks[0],
-            &mut s.work2,
-            &mut s.work3,
-            s.work0.slice_mut(..frames * 512),
-            frames,
-        )?;
-        run_adain_resblk1d(
-            stream,
-            blas,
-            &mut s.gemm,
-            &mut s.adain,
-            s.work0.slice(..frames * 512),
-            &s_style,
-            &w.predictor.n_blocks[1],
-            &mut s.work2,
-            &mut s.work3,
-            s.work1.slice_mut(..f0_len * 256),
-            frames,
-        )?;
-        run_adain_resblk1d(
-            stream,
-            blas,
-            &mut s.gemm,
-            &mut s.adain,
-            s.work1.slice(..f0_len * 256),
-            &s_style,
-            &w.predictor.n_blocks[2],
-            &mut s.work2,
-            &mut s.work3,
-            s.work0.slice_mut(..f0_len * 256),
-            f0_len,
-        )?;
-        blas.sgemm_nt(
-            stream,
-            s.work0.slice(..f0_len * 256),
-            w.predictor.n_proj_w.as_view(),
-            s.n_pred.slice_mut(..f0_len),
-            f0_len,
-            1,
-            256,
-        )?;
-        ops::add_bias_act(
-            stream,
-            s.n_pred.slice_mut(..f0_len),
-            Some(w.predictor.n_proj_b.as_view()),
-            f0_len,
-            1,
-            0,
-            0.0,
-        )?;
-
-        let (trace_f0, trace_n) = if capture_trace {
+        for (blocks, proj_w, proj_b, pred_out) in [
             (
-                Some(gpu::download(stream, s.f0_pred.slice(..f0_len), f0_len)?),
-                Some(gpu::download(stream, s.n_pred.slice(..f0_len), f0_len)?),
-            )
-        } else {
-            (None, None)
-        };
-        mark!("f0n_pred");
+                &w.predictor.f0_blocks,
+                &w.predictor.f0_proj_w,
+                &w.predictor.f0_proj_b,
+                &mut s.f0_pred,
+            ),
+            (
+                &w.predictor.n_blocks,
+                &w.predictor.n_proj_w,
+                &w.predictor.n_proj_b,
+                &mut s.n_pred,
+            ),
+        ] {
+            cx.adain_resblk1d(
+                s.shared.slice(..frames * 512),
+                &s_style,
+                &blocks[0],
+                &mut s.work2,
+                &mut s.work3,
+                s.work0.slice_mut(..frames * 512),
+                frames,
+            )?;
+            cx.adain_resblk1d(
+                s.work0.slice(..frames * 512),
+                &s_style,
+                &blocks[1],
+                &mut s.work2,
+                &mut s.work3,
+                s.work1.slice_mut(..f0_len * 256),
+                frames,
+            )?;
+            cx.adain_resblk1d(
+                s.work1.slice(..f0_len * 256),
+                &s_style,
+                &blocks[2],
+                &mut s.work2,
+                &mut s.work3,
+                s.work0.slice_mut(..f0_len * 256),
+                f0_len,
+            )?;
+            cx.sgemm_bias(
+                s.work0.slice(..f0_len * 256),
+                proj_w.as_view(),
+                proj_b.as_view(),
+                pred_out.slice_mut(..f0_len),
+                f0_len,
+                1,
+                256,
+            )?;
+        }
+
+        let trace_f0 = snap(s.f0_pred.slice(..f0_len))?;
+        let trace_n = snap(s.n_pred.slice(..f0_len))?;
+        mark("f0n_pred")?;
 
         // -----------------------------------------------------------------------------------------
         // Stage D: TextEncoder -> t_en [L, 512] -> asr [F, 512]
@@ -1555,10 +1211,7 @@ impl KokoroEngine {
             512,
         )?;
         for i in 0..3 {
-            run_conv1d(
-                stream,
-                blas,
-                &mut s.gemm,
+            cx.conv1d(
                 s.t_en.slice(..seq_len * 512),
                 &w.text_encoder.cnn_conv[i],
                 None,
@@ -1578,24 +1231,13 @@ impl KokoroEngine {
                 0.2,
             )?;
         }
-        run_bilstm(
-            stream,
-            blas,
-            &mut s.lstm,
+        cx.bilstm(
             s.t_en.slice(..seq_len * 512),
             &w.text_encoder.lstm,
             s.work0.slice_mut(..seq_len * 512),
             seq_len,
         )?;
-        let trace_t_en = if capture_trace {
-            Some(gpu::download(
-                stream,
-                s.work0.slice(..seq_len * 512),
-                seq_len * 512,
-            )?)
-        } else {
-            None
-        };
+        let trace_t_en = snap(s.work0.slice(..seq_len * 512))?;
         ops::align_repeat(
             stream,
             s.work0.slice(..seq_len * 512),
@@ -1608,72 +1250,61 @@ impl KokoroEngine {
         // -----------------------------------------------------------------------------------------
         // Stage E: Decoder + ISTFTNet Generator -> audio [600F]
         // -----------------------------------------------------------------------------------------
-        ops::conv1d_direct(
-            stream,
-            s.f0_pred.slice(..f0_len),
-            w.decoder.f0_conv_w.as_view(),
-            Some(w.decoder.f0_conv_b.as_view()),
-            s.f0_down.slice_mut(..frames),
-            f0_len,
-            frames,
-            1,
-            1,
-            3,
-            2,
-            1,
-            1,
-        )?;
-        ops::conv1d_direct(
-            stream,
-            s.n_pred.slice(..f0_len),
-            w.decoder.n_conv_w.as_view(),
-            Some(w.decoder.n_conv_b.as_view()),
-            s.n_down.slice_mut(..frames),
-            f0_len,
-            frames,
-            1,
-            1,
-            3,
-            2,
-            1,
-            1,
-        )?;
-        blas.sgemm_nt(
-            stream,
+        for (src, cw, cb, dst) in [
+            (
+                &s.f0_pred,
+                &w.decoder.f0_conv_w,
+                &w.decoder.f0_conv_b,
+                &mut s.f0_down,
+            ),
+            (
+                &s.n_pred,
+                &w.decoder.n_conv_w,
+                &w.decoder.n_conv_b,
+                &mut s.n_down,
+            ),
+        ] {
+            ops::conv1d_direct(
+                stream,
+                src.slice(..f0_len),
+                cw.as_view(),
+                Some(cb.as_view()),
+                dst.slice_mut(..frames),
+                f0_len,
+                frames,
+                1,
+                1,
+                3,
+                2,
+                1,
+                1,
+            )?;
+        }
+        cx.sgemm_bias(
             s.asr.slice(..frames * 512),
             w.decoder.asr_res_w.as_view(),
+            w.decoder.asr_res_b.as_view(),
             s.asr_res.slice_mut(..frames * 64),
             frames,
             64,
             512,
         )?;
-        ops::add_bias_act(
-            stream,
-            s.asr_res.slice_mut(..frames * 64),
-            Some(w.decoder.asr_res_b.as_view()),
-            frames,
-            64,
-            0,
-            0.0,
-        )?;
 
         let s_dec = s.style.slice(..128);
-        ops::concat_channels3(
+        ops::concat_channels4(
             stream,
             s.asr.slice(..frames * 512),
             s.f0_down.slice(..frames),
             s.n_down.slice(..frames),
+            s.n_down.slice(..0), // c3 = 0 (3-way concat)
             s.work0.slice_mut(..frames * 514),
             frames,
             512,
             1,
             1,
+            0,
         )?;
-        run_adain_resblk1d(
-            stream,
-            blas,
-            &mut s.gemm,
-            &mut s.adain,
+        cx.adain_resblk1d(
             s.work0.slice(..frames * 514),
             &s_dec,
             &w.decoder.encode,
@@ -1683,7 +1314,7 @@ impl KokoroEngine {
             frames,
         )?;
 
-        for blk_idx in 0..4 {
+        for blk in &w.decoder.decode {
             ops::concat_channels4(
                 stream,
                 s.work1.slice(..frames * 1024),
@@ -1697,13 +1328,8 @@ impl KokoroEngine {
                 1,
                 1,
             )?;
-            let blk = &w.decoder.decode[blk_idx];
             let out_t = if blk.upsample { f0_len } else { frames };
-            run_adain_resblk1d(
-                stream,
-                blas,
-                &mut s.gemm,
-                &mut s.adain,
+            cx.adain_resblk1d(
                 s.work0.slice(..frames * 1090),
                 &s_dec,
                 blk,
@@ -1733,7 +1359,7 @@ impl KokoroEngine {
             f0_len,
             seed,
         )?;
-        mark!("dec+sine+stft");
+        mark("dec+sine+stft")?;
 
         let mut cur_t = f0_len;
         let mut cur_c = 512usize;
@@ -1757,24 +1383,15 @@ impl KokoroEngine {
             // x_source = noise_convs[stage](har) -> work1 -> noise_res[stage] -> res_a (zero copies!)
             let nc = &w.decoder.generator.noise_convs[stage];
             let next_c = nc.c_out;
-            let src_t = run_conv1d(
-                stream,
-                blas,
-                &mut s.gemm,
+            let src_t_est = (n_frames + 2 * nc.pad - nc.dil * (nc.kernel - 1) - 1) / nc.stride + 1;
+            let src_t = cx.conv1d(
                 s.har.slice(..n_frames * 22),
                 nc,
                 None,
-                s.work1.slice_mut(
-                    ..((n_frames + 2 * nc.pad - nc.dil * (nc.kernel - 1) - 1) / nc.stride + 1)
-                        * next_c,
-                ),
+                s.work1.slice_mut(..src_t_est * next_c),
                 n_frames,
             )?;
-            run_adain_resblock1(
-                stream,
-                blas,
-                &mut s.gemm,
-                &mut s.adain,
+            cx.adain_resblock1(
                 s.work1.slice(..src_t * next_c),
                 &mut s.res_a,
                 &s_dec,
@@ -1784,13 +1401,11 @@ impl KokoroEngine {
                 src_t,
             )?;
 
-            // x_up = ups[stage](work0) -> work2 (or directly into work1!)
+            // x_up = ups[stage](work0) -> work1
             let up = &w.decoder.generator.ups[stage];
             let up_t_est = (cur_t - 1) * up.stride - 2 * up.pad + up.kernel;
-            let up_t = run_conv_transpose1d(
-                stream,
-                blas,
-                &mut s.gemm,
+            let up_t = cx.conv_transpose1d(
+                &mut s.col_f32,
                 s.work0.slice(..cur_t * cur_c),
                 up,
                 s.work1.slice_mut(..up_t_est * next_c),
@@ -1829,45 +1444,20 @@ impl KokoroEngine {
 
             // 3 parallel resblocks reading work0 directly -> res_a, res_b, res_c (ZERO copies!)
             let rb_base = stage * 3;
-            run_adain_resblock1(
-                stream,
-                blas,
-                &mut s.gemm,
-                &mut s.adain,
-                s.work0.slice(..stage_t * next_c),
-                &mut s.res_a,
-                &s_dec,
-                &w.decoder.generator.resblocks[rb_base],
-                &mut s.work2,
-                &mut s.work3,
-                stage_t,
-            )?;
-            run_adain_resblock1(
-                stream,
-                blas,
-                &mut s.gemm,
-                &mut s.adain,
-                s.work0.slice(..stage_t * next_c),
-                &mut s.res_b,
-                &s_dec,
-                &w.decoder.generator.resblocks[rb_base + 1],
-                &mut s.work2,
-                &mut s.work3,
-                stage_t,
-            )?;
-            run_adain_resblock1(
-                stream,
-                blas,
-                &mut s.gemm,
-                &mut s.adain,
-                s.work0.slice(..stage_t * next_c),
-                &mut s.res_c,
-                &s_dec,
-                &w.decoder.generator.resblocks[rb_base + 2],
-                &mut s.work2,
-                &mut s.work3,
-                stage_t,
-            )?;
+            for (i, dst) in [&mut s.res_a, &mut s.res_b, &mut s.res_c]
+                .into_iter()
+                .enumerate()
+            {
+                cx.adain_resblock1(
+                    s.work0.slice(..stage_t * next_c),
+                    dst,
+                    &s_dec,
+                    &w.decoder.generator.resblocks[rb_base + i],
+                    &mut s.work2,
+                    &mut s.work3,
+                    stage_t,
+                )?;
+            }
             ops::add3_div3(
                 stream,
                 s.res_a.slice(..stage_t * next_c),
@@ -1879,11 +1469,7 @@ impl KokoroEngine {
 
             cur_t = stage_t;
             cur_c = next_c;
-            if stage == 0 {
-                mark!("gen_s0");
-            } else {
-                mark!("gen_s1");
-            }
+            mark(if stage == 0 { "gen_s0" } else { "gen_s1" })?;
         }
 
         // Post: LeakyReLU(0.01) -> conv_post(128 -> 22, k=7, p=3) -> iSTFT
@@ -1897,11 +1483,11 @@ impl KokoroEngine {
             0.01,
         )?;
         let post_k = 7 * 128;
-        gpu::grow(stream, &mut s.gemm.im2col_f32, cur_t * post_k)?;
+        gpu::grow(stream, &mut cx.gs.im2col_f32, cur_t * post_k)?;
         ops::im2col_f32(
             stream,
             s.work0.slice(..cur_t * 128),
-            s.gemm.im2col_f32.slice_mut(..cur_t * post_k),
+            cx.gs.im2col_f32.slice_mut(..cur_t * post_k),
             cur_t,
             cur_t,
             128,
@@ -1911,23 +1497,14 @@ impl KokoroEngine {
             1,
             post_k,
         )?;
-        blas.sgemm_nt(
-            stream,
-            s.gemm.im2col_f32.slice(..cur_t * post_k),
+        cx.sgemm_bias(
+            cx.gs.im2col_f32.slice(..cur_t * post_k),
             w.decoder.generator.conv_post_w.as_view(),
+            w.decoder.generator.conv_post_b.as_view(),
             s.work1.slice_mut(..cur_t * 22),
             cur_t,
             22,
             post_k,
-        )?;
-        ops::add_bias_act(
-            stream,
-            s.work1.slice_mut(..cur_t * 22),
-            Some(w.decoder.generator.conv_post_b.as_view()),
-            cur_t,
-            22,
-            0,
-            0.0,
         )?;
 
         ops::istft_inverse(
@@ -1938,9 +1515,8 @@ impl KokoroEngine {
         )?;
 
         let audio = gpu::download(stream, s.audio.slice(..t_audio), t_audio)?;
+        mark("post+istft+dl")?;
         if prof {
-            stream.synchronize()?;
-            prof_parts.push(("post+istft+dl", t_mark.elapsed().as_secs_f64() * 1000.0));
             let total: f64 = prof_parts.iter().map(|(_, ms)| *ms).sum();
             let line: String = prof_parts
                 .iter()
@@ -1949,18 +1525,14 @@ impl KokoroEngine {
                 .join(" | ");
             eprintln!("PROFILE [L={seq_len}, F={frames}, tot={total:.2}ms]: {line}");
         }
-        let trace = if capture_trace {
-            Some(StageTrace {
-                bert_dur: trace_bert.unwrap(),
-                d_en: trace_d_en.unwrap(),
-                d: trace_d.unwrap(),
-                f0_pred: trace_f0.unwrap(),
-                n_pred: trace_n.unwrap(),
-                t_en: trace_t_en.unwrap(),
-            })
-        } else {
-            None
-        };
+        let trace = capture_trace.then(|| StageTrace {
+            bert_dur: trace_bert.unwrap(),
+            d_en: trace_d_en.unwrap(),
+            d: trace_d.unwrap(),
+            f0_pred: trace_f0.unwrap(),
+            n_pred: trace_n.unwrap(),
+            t_en: trace_t_en.unwrap(),
+        });
 
         Ok(SynthOutput {
             audio,

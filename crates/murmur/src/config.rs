@@ -70,15 +70,19 @@ impl KokoroConfig {
     }
 }
 
+fn env_path(var: &str) -> Option<PathBuf> {
+    std::env::var(var)
+        .ok()
+        .filter(|p| !p.is_empty())
+        .map(PathBuf::from)
+}
+
 fn cache_base_dir() -> PathBuf {
-    if let Ok(p) = std::env::var("XDG_CACHE_HOME")
-        && !p.is_empty()
-    {
-        return PathBuf::from(p);
-    }
-    std::env::home_dir()
-        .unwrap_or_else(|| PathBuf::from("/tmp"))
-        .join(".cache")
+    env_path("XDG_CACHE_HOME").unwrap_or_else(|| {
+        std::env::home_dir()
+            .unwrap_or_else(|| PathBuf::from("/tmp"))
+            .join(".cache")
+    })
 }
 
 pub fn murmur_cache_dir() -> PathBuf {
@@ -86,17 +90,9 @@ pub fn murmur_cache_dir() -> PathBuf {
 }
 
 fn hf_cache_dir() -> PathBuf {
-    if let Ok(p) = std::env::var("HF_HUB_CACHE")
-        && !p.is_empty()
-    {
-        return PathBuf::from(p);
-    }
-    if let Ok(p) = std::env::var("HF_HOME")
-        && !p.is_empty()
-    {
-        return PathBuf::from(p).join("hub");
-    }
-    cache_base_dir().join("huggingface/hub")
+    env_path("HF_HUB_CACHE")
+        .or_else(|| env_path("HF_HOME").map(|p| p.join("hub")))
+        .unwrap_or_else(|| cache_base_dir().join("huggingface/hub"))
 }
 
 fn is_complete_model_dir(p: &Path) -> bool {

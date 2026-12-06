@@ -21,14 +21,6 @@ pub fn bid_y() -> i32 {
     thread::blockIdx_y() as i32
 }
 #[inline(always)]
-pub fn bid_z() -> i32 {
-    thread::blockIdx_z() as i32
-}
-#[inline(always)]
-pub fn nbid_x() -> i32 {
-    thread::gridDim_x() as i32
-}
-#[inline(always)]
 pub fn nbid_y() -> i32 {
     thread::gridDim_y() as i32
 }
@@ -89,11 +81,6 @@ pub fn sinf(x: f32) -> f32 {
 }
 
 #[inline(always)]
-pub fn cosf(x: f32) -> f32 {
-    x.cos()
-}
-
-#[inline(always)]
 pub fn atan2f(y: f32, x: f32) -> f32 {
     libm::atan2f(y, x)
 }
@@ -101,11 +88,6 @@ pub fn atan2f(y: f32, x: f32) -> f32 {
 #[inline(always)]
 pub fn expf(x: f32) -> f32 {
     x.exp()
-}
-
-#[inline(always)]
-pub fn logf(x: f32) -> f32 {
-    x.ln()
 }
 
 #[inline(always)]

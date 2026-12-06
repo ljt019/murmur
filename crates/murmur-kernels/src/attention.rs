@@ -7,7 +7,7 @@
 //! Each warp (`32` threads) computes one full `(qi, head)` output row using `2` elements per lane
 //! (`d0 = lane`, `d1 = lane + 32`), eliminating all `__syncthreads()` barriers and shared memory.
 
-use crate::common::{bid_x, bid_y, expf, fmaxf, shuffle_xor_f32, tid};
+use crate::common::{bid_x, bid_y, expf, fmaxf, tid, warp_sum};
 
 // Grid: `(L.div_ceil(4), 12)`, Block: `(128,)` (4 warps per block = 4 query positions per block).
 gpu_kernel! {
@@ -46,13 +46,7 @@ gpu_kernel! {
             let k_row = (ki as usize) * hid;
             let kv0 = unsafe { *k.add(k_row + col0) };
             let kv1 = unsafe { *k.add(k_row + col1) };
-            let mut dot = qv0 * kv0 + qv1 * kv1;
-            dot += shuffle_xor_f32(dot, 16);
-            dot += shuffle_xor_f32(dot, 8);
-            dot += shuffle_xor_f32(dot, 4);
-            dot += shuffle_xor_f32(dot, 2);
-            dot += shuffle_xor_f32(dot, 1);
-            let score = dot * scale;
+            let score = warp_sum(qv0 * kv0 + qv1 * kv1) * scale;
 
             let m_new = fmaxf(m, score);
             let alpha = expf(m - m_new);
