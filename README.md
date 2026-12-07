@@ -16,8 +16,9 @@ Inference engine for [`hexgrad/Kokoro-82M`](https://huggingface.co/hexgrad/Kokor
 | NVIDIA Ada | `sm_89` | CUDA | INT8, BF16, FP32 |
 | NVIDIA Blackwell | `sm_120` | CUDA | INT8, BF16, FP32 |
 | AMD Strix Halo (RDNA 3.5) | `gfx1151` | ROCm 7 | INT8, BF16, FP32 |
+| CPU (`x86_64` / `aarch64`) | AVX-512 VNNI / AVX2 / portable | CPU | INT8, BF16, FP32 |
 
-CUDA is the default backend. For ROCm, build with `--no-default-features --features rocm` (uses `amdhip64` and `rocblas` via [`rocm-rs`](https://crates.io/crates/rocm-rs)).
+CUDA is the default backend. For ROCm, build with `--no-default-features --features rocm` (uses `amdhip64` and `rocblas` via [`rocm-rs`](https://crates.io/crates/rocm-rs)). For CPU-only builds (no GPU toolkit or Nix required), build with `--no-default-features --features cpu`.
 
 ## Benchmarks
 
@@ -32,6 +33,7 @@ End-to-end 24 kHz mono synthesis (`p50`, `af_heart`, `speed=1.0`):
 | NVIDIA RTX 3060 12 GB | `sm_86` | `fp32` | 24.55 ms (63.1x) | 44.47 ms (70.8x) | 80.00 ms (75.0x) | 328.92 ms (76.8x) |
 | NVIDIA RTX 3060 12 GB | `sm_86` | PyTorch FP32 | 67.24 ms (23.1x) | 61.22 ms (51.5x) | 139.64 ms (43.0x) | 402.40 ms (62.7x) |
 | AMD Strix Halo (ROCm 7.2) | `gfx1151` | `int8` | **16.52 ms (93.8x)** | **26.45 ms (119.1x)** | **43.29 ms (138.6x)** | **185.65 ms (136.0x)** |
+| AMD Ryzen 9 9950X3D | `cpu-x86_64` | `int8` | 125.45 ms (12.4x) | 213.64 ms (14.7x) | 318.90 ms (18.8x) | 1119.21 ms (22.6x) |
 
 ## Quick start
 
@@ -59,6 +61,13 @@ cargo build --release --no-default-features --features rocm
 
 Outside Nix, set `ROCM_PATH=/opt/rocm` (or colon-separated `ROCM_LIB_DIRS`) and `SKIP_BINDGEN=1` so `rocm-rs` uses its pre-generated bindings and `build.rs` links `amdhip64` and `rocblas` directly. Override the target GPU architecture with `MURMUR_ROCM_ARCH` (defaults to `gfx1151`).
 
+### CPU
+
+```bash
+cargo build --release --no-default-features --features cpu
+./target/release/murmur --quant int8 serve --host 0.0.0.0 --port 8880
+```
+
 ### Kernel architecture
 
 All GPU kernels live in `crates/murmur-kernels` and share model-level implementations (`elem`, `attention`, `rnn`, `conv`, `signal`) behind `src/arch/`, specializing only the Tensor-Core W8A8 INT8 GEMM per hardware target:
@@ -72,6 +81,7 @@ Both backends use Rust 1.99.1 with `rust-src`, `rustc-dev`, and `llvm-tools` (pi
 ```bash
 cargo test --release -- --test-threads=1                                         # CUDA unit + GPU kernel tests
 cargo test --release --no-default-features --features rocm -- --test-threads=1   # ROCm unit + GPU kernel tests
+cargo test --release --no-default-features --features cpu -- --test-threads=1    # CPU unit + op tests
 ./target/release/murmur --quant int8 verify    # determinism + G2P/timestamp verification
 ./target/release/murmur --quant int8 bench     # short/medium/long/max throughput bench
 ```
