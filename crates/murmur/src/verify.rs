@@ -96,8 +96,8 @@ pub fn run_verify(
     let (_, pack) = voices.get("af_heart")?;
     let ps = "həlˈO wˈɜɹld!";
     let ref_s = pack.style_for_len(ps.chars().count());
-    let run1 = engine.forward_phonemes(ps, ref_s, 1.0, true, false)?;
-    let run2 = engine.forward_phonemes(ps, ref_s, 1.0, true, false)?;
+    let run1 = engine.forward_phonemes(ps, ref_s, 1.0, false)?;
+    let run2 = engine.forward_phonemes(ps, ref_s, 1.0, false)?;
     assert_eq!(run1.pred_dur, run2.pred_dur, "pred_dur non-deterministic");
     let max_drift = run1
         .audio
@@ -120,7 +120,7 @@ pub fn run_verify(
     assert!(!chunks.is_empty());
     let c0 = &chunks[0];
     let s0 = pack.style_for_len(c0.phonemes.chars().count());
-    let out0 = engine.forward_phonemes(&c0.phonemes, s0, 1.0, true, false)?;
+    let out0 = engine.forward_phonemes(&c0.phonemes, s0, 1.0, false)?;
     let ts = join_timestamps(&c0.tokens, &out0.pred_dur);
     let audio_dur = out0.audio.len() as f64 / SAMPLE_RATE as f64;
     if ts.is_empty() {
@@ -163,7 +163,7 @@ pub fn run_verify(
         for case in &oracle.cases {
             let (_, vpack) = voices.get(&case.voice)?;
             let rs = vpack.style_for_len(case.phonemes.chars().count());
-            let out = engine.forward_phonemes(&case.phonemes, rs, case.speed, true, true)?;
+            let out = engine.forward_phonemes(&case.phonemes, rs, case.speed, true)?;
             let dur_exact = out.pred_dur == case.pred_dur;
             let got_sub: Vec<f32> = out.audio.iter().step_by(16).copied().collect();
             let (corr, snr, max_abs) = pearson_and_snr(&got_sub, &case.audio_f32);

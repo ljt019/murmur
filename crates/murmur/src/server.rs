@@ -232,7 +232,7 @@ impl AppState {
             return Ok(None);
         }
         let infer_t0 = Instant::now();
-        let out = eng.forward_phonemes(phonemes, ref_s, speed, false, false)?;
+        let out = eng.forward_phonemes(phonemes, ref_s, speed, false)?;
         let infer_s = infer_t0.elapsed().as_secs_f64();
         drop(eng);
         self.metrics.record_chunk(wait_s, infer_s, out.audio.len());

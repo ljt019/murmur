@@ -379,13 +379,11 @@ pub fn adain1d_act(
 
     let (sum, sum2) = x
         .par_chunks(step)
-        .fold(
-            || (vec![0.0f64; c_dim], vec![0.0f64; c_dim]),
-            |(mut s, mut s2), chunk| {
-                adain_stats(use_avx2, chunk, c_dim, &mut s, &mut s2);
-                (s, s2)
-            },
-        )
+        .map(|chunk| {
+            let (mut s, mut s2) = (vec![0.0f64; c_dim], vec![0.0f64; c_dim]);
+            adain_stats(use_avx2, chunk, c_dim, &mut s, &mut s2);
+            (s, s2)
+        })
         .reduce(
             || (vec![0.0f64; c_dim], vec![0.0f64; c_dim]),
             |(mut sa, mut s2a), (sb, s2b)| {

@@ -77,8 +77,6 @@ enum Commands {
         phonemes: bool,
         #[arg(long)]
         timestamps_out: Option<PathBuf>,
-        #[arg(long)]
-        deterministic: bool,
     },
     /// Verify determinism, G2P timestamps, and optional PyTorch oracle parity.
     Verify {
@@ -142,7 +140,6 @@ async fn main() -> Result<()> {
             format,
             phonemes,
             timestamps_out,
-            deterministic,
         } => {
             let (mut engine, voices) = load_runtime()?;
             let (resolved, pack) = voices.get(&voice)?;
@@ -159,7 +156,7 @@ async fn main() -> Result<()> {
 
             if phonemes {
                 let ref_s = pack.style_for_len(text.chars().count());
-                let res = engine.forward_phonemes(&text, ref_s, speed, deterministic, false)?;
+                let res = engine.forward_phonemes(&text, ref_s, speed, false)?;
                 all_pcm.extend_from_slice(&f32_to_i16(&res.audio, 1.0));
             } else {
                 let british = is_british(None, &resolved);
@@ -173,13 +170,7 @@ async fn main() -> Result<()> {
                 let total = chunks.len();
                 for (idx, chunk) in chunks.into_iter().enumerate() {
                     let ref_s = pack.style_for_len(chunk.phonemes.chars().count());
-                    let res = engine.forward_phonemes(
-                        &chunk.phonemes,
-                        ref_s,
-                        speed,
-                        deterministic,
-                        false,
-                    )?;
+                    let res = engine.forward_phonemes(&chunk.phonemes, ref_s, speed, false)?;
                     let (trimmed, ts) = postprocess_chunk(
                         &res.audio,
                         &res.pred_dur,
@@ -218,7 +209,7 @@ async fn main() -> Result<()> {
             g2p::warmup(is_british(None, &default_voice));
             let (mut engine, voices) = load_runtime()?;
             let (_, pack) = voices.get(&default_voice)?;
-            let _ = engine.forward_phonemes("həloʊ", pack.style_for_len(5), 1.0, true, false)?;
+            let _ = engine.forward_phonemes("həloʊ", pack.style_for_len(5), 1.0, false)?;
             let state = Arc::new(AppState::new(engine, voices, default_voice));
             server::serve(state, &host, port).await
         }
