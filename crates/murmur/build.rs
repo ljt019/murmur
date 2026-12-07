@@ -9,6 +9,18 @@ use std::process::Command;
 // In both cases, generates typed host launch wrappers in $OUT_DIR/kernels.rs.
 
 fn main() {
+    let cuda = env::var_os("CARGO_FEATURE_CUDA").is_some();
+    let rocm = env::var_os("CARGO_FEATURE_ROCM").is_some();
+    let cpu = env::var_os("CARGO_FEATURE_CPU").is_some();
+    assert!(
+        usize::from(cuda) + usize::from(rocm) + usize::from(cpu) == 1,
+        "exactly one of features `cuda`, `rocm`, or `cpu` must be enabled"
+    );
+    if cpu {
+        println!("cargo:rerun-if-changed=build.rs");
+        return;
+    }
+
     for p in [
         "build.rs",
         "../murmur-kernels/src",
@@ -18,13 +30,6 @@ fn main() {
     ] {
         println!("cargo:rerun-if-changed={p}");
     }
-
-    let cuda = env::var_os("CARGO_FEATURE_CUDA").is_some();
-    let rocm = env::var_os("CARGO_FEATURE_ROCM").is_some();
-    assert!(
-        cuda ^ rocm,
-        "exactly one of features `cuda` or `rocm` must be enabled"
-    );
 
     let kernels_dir =
         PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap()).join("../murmur-kernels");

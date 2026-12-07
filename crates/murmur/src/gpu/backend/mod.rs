@@ -1,4 +1,4 @@
-//! Internal GPU runtime/BLAS backend seam (`cuda` via `cudarc`, `rocm` via `rocm-rs`).
+//! Internal compute runtime/BLAS backend seam (`cuda`, `rocm`, or `cpu`).
 
 #[cfg(feature = "cuda")]
 mod cuda;
@@ -13,3 +13,10 @@ pub use cuda_blas::BlasContext;
 mod rocm;
 #[cfg(feature = "rocm")]
 pub use rocm::*;
+
+#[cfg(feature = "cpu")]
+mod cpu;
+#[cfg(feature = "cpu")]
+pub mod cpu_ops;
+#[cfg(feature = "cpu")]
+pub use cpu::*;

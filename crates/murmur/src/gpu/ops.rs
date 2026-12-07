@@ -1,39 +1,11 @@
 //! Typed host wrappers over `murmur-kernels` and W8A8 INT8 Tensor-Core GEMM dispatch.
 
+pub use super::Conv1dGeom;
 use super::launch::{Launch, kernels};
 use super::{
     DevPtr, DeviceView, DeviceViewMut, GemmInput, Stream, check_len, dev_ptr, dev_ptr_mut, opt_ptr,
 };
 use anyhow::{Result, bail};
-
-#[derive(Clone, Copy, Debug)]
-pub struct Conv1dGeom {
-    pub c_in: usize,
-    pub kernel: usize,
-    pub stride: usize,
-    pub pad: usize,
-    pub dil: usize,
-}
-
-impl Conv1dGeom {
-    pub fn dense(c_in: usize) -> Self {
-        Self {
-            c_in,
-            kernel: 1,
-            stride: 1,
-            pad: 0,
-            dil: 1,
-        }
-    }
-
-    pub fn is_pointwise(self) -> bool {
-        self.kernel == 1 && self.stride == 1 && self.pad == 0
-    }
-
-    pub fn t_out(self, t_in: usize) -> usize {
-        (t_in + 2 * self.pad - self.dil * (self.kernel - 1) - 1) / self.stride + 1
-    }
-}
 
 pub fn albert_embed_norm(
     stream: &Stream,

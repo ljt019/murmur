@@ -1,9 +1,41 @@
 #![allow(clippy::too_many_arguments, clippy::missing_safety_doc)]
-//! murmur's GPU host layer, backed by CUDA (`cudarc`) or ROCm (`rocm-rs`) behind `backend/`.
+//! murmur's compute backend layer: CUDA (`cudarc`), ROCm (`rocm-rs`), or pure-Rust CPU (`gemm` + `rayon`).
 
 pub mod backend;
 pub mod launch;
+#[cfg(not(feature = "cpu"))]
 pub mod ops;
+#[cfg(feature = "cpu")]
+pub use backend::cpu_ops as ops;
+
+#[derive(Clone, Copy, Debug)]
+pub struct Conv1dGeom {
+    pub c_in: usize,
+    pub kernel: usize,
+    pub stride: usize,
+    pub pad: usize,
+    pub dil: usize,
+}
+
+impl Conv1dGeom {
+    pub fn dense(c_in: usize) -> Self {
+        Self {
+            c_in,
+            kernel: 1,
+            stride: 1,
+            pad: 0,
+            dil: 1,
+        }
+    }
+
+    pub fn is_pointwise(self) -> bool {
+        self.kernel == 1 && self.stride == 1 && self.pad == 0
+    }
+
+    pub fn t_out(self, t_in: usize) -> usize {
+        (t_in + 2 * self.pad - self.dil * (self.kernel - 1) - 1) / self.stride + 1
+    }
+}
 
 pub use backend::{
     BlasContext, DeviceBuf, DeviceView, DeviceViewMut, Pod, Stream, alloc_zeros as alloc,
@@ -12,6 +44,7 @@ pub use backend::{
 pub use half::bf16;
 
 use anyhow::{Result, bail};
+#[cfg(not(feature = "cpu"))]
 use backend::RawDevicePtr;
 use std::fmt::Display;
 
@@ -51,22 +84,27 @@ pub fn download<T: Pod>(stream: &Stream, src: DeviceView<'_, T>) -> Result<Vec<T
 }
 
 /// Typed raw device pointer passed to kernel launchers.
+#[cfg(not(feature = "cpu"))]
 #[repr(transparent)]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct DevPtr(pub(crate) u64);
 
+#[cfg(not(feature = "cpu"))]
 impl DevPtr {
     pub(crate) const NULL: Self = Self(0);
 }
 
+#[cfg(not(feature = "cpu"))]
 pub(crate) fn dev_ptr<T>(v: &impl RawDevicePtr<T>) -> DevPtr {
     DevPtr(v.raw_dev_addr())
 }
 
+#[cfg(not(feature = "cpu"))]
 pub(crate) fn dev_ptr_mut<T>(v: &mut impl RawDevicePtr<T>) -> DevPtr {
     DevPtr(v.raw_dev_addr())
 }
 
+#[cfg(not(feature = "cpu"))]
 pub(crate) fn opt_ptr<T>(v: &Option<impl RawDevicePtr<T>>) -> DevPtr {
     v.as_ref().map_or(DevPtr::NULL, dev_ptr)
 }
