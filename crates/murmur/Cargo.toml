@@ -27,7 +27,7 @@ half = { version = "2", features = ["bytemuck"] }
 loqui-g2p = "0.4"
 ogg = "0.9"
 oxideav-aac = "0.1"
-parking_lot = "0.12"
+parking_lot = "0.13"
 prometheus-client = "0.26"
 pytorch-reader = "0.22"
 regex = "1"
