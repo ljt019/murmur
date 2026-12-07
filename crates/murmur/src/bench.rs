@@ -48,13 +48,13 @@ pub fn run_bench(
     for (label, ps) in cases {
         let ref_s = pack.style_for_len(ps.chars().count());
         for _ in 0..warmup {
-            let _ = engine.forward_phonemes(ps, ref_s, 1.0, false, false)?;
+            let _ = engine.forward_phonemes(ps, ref_s, 1.0, false)?;
         }
         let mut times = Vec::with_capacity(iters);
         let mut audio_len = 0usize;
         for _ in 0..iters {
             let t0 = Instant::now();
-            let out = engine.forward_phonemes(ps, ref_s, 1.0, false, false)?;
+            let out = engine.forward_phonemes(ps, ref_s, 1.0, false)?;
             times.push(t0.elapsed().as_secs_f64() * 1000.0);
             audio_len = out.audio.len();
         }

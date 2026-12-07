@@ -658,7 +658,6 @@ pub struct KokoroEngine {
     blas: BlasContext,
     stream: Stream,
     scratch: Scratch,
-    seed_counter: u32,
 }
 
 impl KokoroEngine {
@@ -709,7 +708,6 @@ impl KokoroEngine {
             stream,
             blas,
             scratch,
-            seed_counter: 1,
         })
     }
 
@@ -720,7 +718,6 @@ impl KokoroEngine {
         phonemes: &str,
         ref_s: &[f32],
         speed: f32,
-        deterministic: bool,
         capture_trace: bool,
     ) -> Result<SynthOutput> {
         if ref_s.len() != 256 {
@@ -1100,12 +1097,6 @@ impl KokoroEngine {
         }
 
         // Generator: SineGen + forward STFT (reuses `s.audio` as temporary `har_source`)
-        let seed = if deterministic {
-            42
-        } else {
-            self.seed_counter = self.seed_counter.wrapping_add(1).max(1);
-            self.seed_counter as i32
-        };
         ops::sinegen_and_stft(
             stream,
             s.f0_pred.slice(..f0_len),
@@ -1115,7 +1106,7 @@ impl KokoroEngine {
             s.audio.slice_mut(..t_audio),
             s.har.slice_mut(..n_frames * 22),
             f0_len,
-            seed,
+            42,
         )?;
         mark("dec+sine+stft")?;
 
